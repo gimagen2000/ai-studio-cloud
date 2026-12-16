@@ -49,7 +49,6 @@ def expand_prompt(
             {"role": "user", "content": f"Raw idea: {idea}"},
         ],
         temperature=0.8,
-        max_tokens=1000,
     )
 
     choice = response.choices[0]
