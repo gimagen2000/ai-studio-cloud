@@ -49,7 +49,18 @@ def expand_prompt(
             {"role": "user", "content": f"Raw idea: {idea}"},
         ],
         temperature=0.8,
-        max_tokens=450,
+        max_tokens=1000,
     )
 
-    return response.choices[0].message.content.strip()
+    choice = response.choices[0]
+    content = choice.message.content
+
+    if not content:
+        used_model = getattr(response, "model", model)
+        reason = getattr(choice, "finish_reason", "desconocido")
+        raise ValueError(
+            f"El modelo ({used_model}) devolvió texto vacío. Motivo: {reason}. "
+            "Cambia a un modelo sin filtros en tus Secrets."
+        )
+
+    return content.strip()
