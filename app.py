@@ -1,6 +1,12 @@
 import streamlit as st
 from datetime import datetime
-from modules.prompt_expander import expand_prompt
+from modules.prompt_expander import (
+    build_local_prompt,
+    STYLE_MAP,
+    LIGHTING_MAP,
+    SHOT_MAP,
+    LENS_MAP,
+)
 from modules.drive_manager import get_drive_service, test_connection, upload_bytes, list_gallery
 
 st.set_page_config(
@@ -33,17 +39,10 @@ with st.sidebar:
         ["16:9 (Horizontal)", "9:16 (Vertical / Reels)", "1:1 (Cuadrado)", "4:5 (Retrato)"],
     )
 
-    style = st.selectbox(
-        "Estilo visual",
-        [
-            "Fotorrealista / Cine 35mm",
-            "Hiperrealista / Raw Photo",
-            "Oscuro / Neo-Noir",
-            "Ciencia Ficción / Cyberpunk",
-            "Animación 3D / Unreal Engine 5",
-            "Estilo libre (seguir solo mi descripción)",
-        ],
-    )
+    style = st.selectbox("Estilo visual", list(STYLE_MAP.keys()))
+    lighting = st.selectbox("Iluminación", list(LIGHTING_MAP.keys()))
+    shot = st.selectbox("Plano / Encuadre", list(SHOT_MAP.keys()))
+    lens = st.selectbox("Lente / Cámara", list(LENS_MAP.keys()))
 
     camera_motion = "Static"
     if media_type == "Video":
@@ -61,7 +60,7 @@ with st.sidebar:
 
     st.divider()
     st.caption("Estado de módulos")
-    st.success("Fase 1: Expansor LLM listo")
+    st.success("Fase 1: Constructor local ($0)")
     st.success("Fase 2: Google Drive integrado")
     st.info("Fase 3: GPU RunPod (pendiente)")
 
@@ -75,37 +74,31 @@ with tab_gen:
     col1, col2 = st.columns([1, 1], gap="large")
 
     with col1:
-        st.subheader("1. Tu idea (sin filtros)")
+        st.subheader("1. Tu escena base")
         raw_idea = st.text_area(
-            "Describe exactamente lo que quieres crear (en español o inglés):",
+            "Describe el sujeto y la acción (preferiblemente en inglés para mejores resultados en GPU):",
             height=180,
-            placeholder="Ej: Un auto clásico recorriendo una carretera costera bajo tormenta eléctrica de noche...",
+            placeholder="Ej: A classic 1997 sedan driving on a coastal highway during a thunderstorm at night...",
         )
 
-        if st.button("✨ Desarrollar descripción con IA", type="primary", use_container_width=True):
+        if st.button("🛠️ Armar guion técnico ($0)", type="primary", use_container_width=True):
             if not raw_idea.strip():
-                st.warning("Escribe primero una idea para expandir.")
+                st.warning("Escribe primero la escena base.")
             else:
-                try:
-                    with st.spinner("Redactando dirección de arte y detalles técnicos..."):
-                        st.session_state.expanded_prompt = expand_prompt(
-                            idea=raw_idea,
-                            media_type=media_type,
-                            style=style,
-                            camera_motion=camera_motion,
-                            api_key=st.secrets["LLM_API_KEY"],
-                            base_url=st.secrets["LLM_BASE_URL"],
-                            model=st.secrets["LLM_MODEL"],
-                        )
-                except KeyError:
-                    st.error("Faltan las credenciales LLM en Secrets.")
-                except Exception as e:
-                    st.error(f"Error al conectar con el LLM: {e}")
+                st.session_state.expanded_prompt = build_local_prompt(
+                    idea=raw_idea,
+                    media_type=media_type,
+                    style=style,
+                    lighting=lighting,
+                    shot=shot,
+                    lens=lens,
+                    camera_motion=camera_motion,
+                )
 
     with col2:
         st.subheader("2. Prompt maestro (editable)")
         final_prompt = st.text_area(
-            "Este es el prompt técnico en inglés que recibirá la GPU:",
+            "Este es el prompt final que recibirá la GPU:",
             value=st.session_state.expanded_prompt,
             height=180,
             key="editable_prompt",
