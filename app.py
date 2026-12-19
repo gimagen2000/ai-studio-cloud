@@ -15,8 +15,8 @@ st.set_page_config(
     layout="wide",
 )
 
-if "expanded_prompt" not in st.session_state:
-    st.session_state.expanded_prompt = ""
+if "editable_prompt" not in st.session_state:
+    st.session_state.editable_prompt = ""
 
 
 def init_drive():
@@ -85,7 +85,7 @@ with tab_gen:
             if not raw_idea.strip():
                 st.warning("Escribe primero la escena base.")
             else:
-                st.session_state.expanded_prompt = build_local_prompt(
+                st.session_state.editable_prompt = build_local_prompt(
                     idea=raw_idea,
                     media_type=media_type,
                     style=style,
@@ -99,7 +99,6 @@ with tab_gen:
         st.subheader("2. Prompt maestro (editable)")
         final_prompt = st.text_area(
             "Este es el prompt final que recibirá la GPU:",
-            value=st.session_state.expanded_prompt,
             height=180,
             key="editable_prompt",
         )
