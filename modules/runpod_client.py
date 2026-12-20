@@ -1,6 +1,8 @@
+import io
 import time
 import base64
 import requests
+from PIL import Image, ImageOps
 
 
 def build_flux_workflow(prompt: str, width: int = 1024, height: int = 1024, seed: int = 42) -> dict:
@@ -125,6 +127,18 @@ def _decode_video_output(output) -> bytes:
     raise ValueError(f"Formato de salida de video no reconocido: {output}")
 
 
+def _to_jpeg_data_uri(image_bytes: bytes) -> str:
+    """Convierte cualquier imagen (PNG/JPG/WEBP) a JPEG RGB en formato Data URI."""
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img = ImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=95)
+        b64_str = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return f"data:image/jpeg;base64,{b64_str}"
+
+
 def run_video_job(
     api_key: str,
     endpoint_id: str,
@@ -134,8 +148,12 @@ def run_video_job(
     height: int = 480,
     seed: int = 42,
     timeout_sec: int = 600,
+    negative_prompt: str = "blurry, low quality, distorted, deformed, watermark",
+    length: int = 81,
+    steps: int = 10,
+    cfg: float = 2.0,
 ) -> bytes:
-    """Envía un trabajo de video (T2V o I2V) al endpoint de Wan2.2 en RunPod."""
+    """Envía un trabajo de video (T2V o I2V) al endpoint de Wan2.2 / LTX en RunPod."""
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -144,12 +162,16 @@ def run_video_job(
 
     payload = {
         "prompt": prompt,
+        "negative_prompt": negative_prompt,
+        "seed": seed,
+        "cfg": cfg,
         "width": width,
         "height": height,
-        "seed": seed,
+        "length": length,
+        "steps": steps,
     }
     if image_bytes:
-        payload["image_base64"] = base64.b64encode(image_bytes).decode("utf-8")
+        payload["image_base64"] = _to_jpeg_data_uri(image_bytes)
 
     resp = requests.post(
         f"{base_url}/run",
