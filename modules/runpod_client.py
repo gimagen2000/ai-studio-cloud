@@ -54,14 +54,13 @@ def run_comfyui_job(
     workflow: dict,
     timeout_sec: int = 300,
 ) -> bytes:
-    """Envía el trabajo a RunPod Serverless, espera el resultado y devuelve los bytes del archivo."""
+    """Envía un trabajo de imagen a RunPod Serverless y devuelve los bytes del PNG."""
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
     base_url = f"https://api.runpod.ai/v2/{endpoint_id}"
 
-    # 1. Enviar trabajo a la cola de GPU
     resp = requests.post(
         f"{base_url}/run",
         headers=headers,
@@ -71,7 +70,6 @@ def run_comfyui_job(
     resp.raise_for_status()
     job_id = resp.json()["id"]
 
-    # 2. Consultar estado hasta que termine
     start = time.time()
     while time.time() - start < timeout_sec:
         status_resp = requests.get(f"{base_url}/status/{job_id}", headers=headers, timeout=30)
@@ -98,3 +96,83 @@ def run_comfyui_job(
         time.sleep(3)
 
     raise TimeoutError("RunPod tardó demasiado en responder (timeout alcanzado).")
+
+
+def _decode_video_output(output) -> bytes:
+    """Extrae los bytes del MP4 sin importar si el worker responde en base64 o URL."""
+    if isinstance(output, str):
+        if output.startswith("http"):
+            return requests.get(output, timeout=120).content
+        return base64.b64decode(output.split(",")[-1])
+
+    if isinstance(output, dict):
+        for key in ("video", "video_base64", "video_url", "output", "message"):
+            val = output.get(key)
+            if isinstance(val, str) and val:
+                if val.startswith("http"):
+                    return requests.get(val, timeout=120).content
+                return base64.b64decode(val.split(",")[-1])
+        videos = output.get("videos")
+        if isinstance(videos, list) and videos:
+            first = videos[0]
+            if isinstance(first, dict) and "data" in first:
+                return base64.b64decode(first["data"].split(",")[-1])
+            if isinstance(first, str):
+                if first.startswith("http"):
+                    return requests.get(first, timeout=120).content
+                return base64.b64decode(first.split(",")[-1])
+
+    raise ValueError(f"Formato de salida de video no reconocido: {output}")
+
+
+def run_video_job(
+    api_key: str,
+    endpoint_id: str,
+    prompt: str,
+    image_bytes: bytes = None,
+    width: int = 832,
+    height: int = 480,
+    seed: int = 42,
+    timeout_sec: int = 600,
+) -> bytes:
+    """Envía un trabajo de video (T2V o I2V) al endpoint de Wan2.2 en RunPod."""
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    base_url = f"https://api.runpod.ai/v2/{endpoint_id}"
+
+    payload = {
+        "prompt": prompt,
+        "width": width,
+        "height": height,
+        "seed": seed,
+    }
+    if image_bytes:
+        payload["image_base64"] = base64.b64encode(image_bytes).decode("utf-8")
+
+    resp = requests.post(
+        f"{base_url}/run",
+        headers=headers,
+        json={"input": payload},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    job_id = resp.json()["id"]
+
+    start = time.time()
+    while time.time() - start < timeout_sec:
+        status_resp = requests.get(f"{base_url}/status/{job_id}", headers=headers, timeout=30)
+        status_resp.raise_for_status()
+        data = status_resp.json()
+        status = data.get("status")
+
+        if status == "COMPLETED":
+            return _decode_video_output(data.get("output"))
+
+        if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+            raise RuntimeError(f"El trabajo de video falló ({status}): {data.get('error')}")
+
+        time.sleep(5)
+
+    raise TimeoutError("RunPod tardó demasiado en generar el video (timeout de 10 min).")
