@@ -165,6 +165,27 @@ def _to_jpeg_base64(image_bytes: bytes, width: int = None, height: int = None) -
         return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
+def _normalize_lora_pairs(lora_pairs: list) -> list:
+    """Valida y normaliza pares LoRA al formato esperado por el worker de RunPod."""
+    cleaned = []
+    for idx, item in enumerate(lora_pairs):
+        if not isinstance(item, dict):
+            raise ValueError(f"El elemento #{idx + 1} de lora_pairs debe ser un diccionario.")
+        high = str(item.get("high") or "").strip()
+        low = str(item.get("low") or "").strip()
+        if not high or not low:
+            raise ValueError(f"El par LoRA #{idx + 1} requiere los nombres 'high' y 'low' (.safetensors).")
+        cleaned.append(
+            {
+                "high": high,
+                "low": low,
+                "high_weight": float(item.get("high_weight", 1.0)),
+                "low_weight": float(item.get("low_weight", 1.0)),
+            }
+        )
+    return cleaned
+
+
 def run_video_job(
     api_key: str,
     endpoint_id: str,
@@ -178,8 +199,9 @@ def run_video_job(
     length: int = None,
     steps: int = None,
     cfg: float = None,
+    lora_pairs: list = None,
 ) -> bytes:
-    """Envía un trabajo de video al endpoint LTX/Wan2.2 con base64 puro y parámetros opcionales."""
+    """Envía un trabajo de video al endpoint LTX/Wan2.2 con base64 puro, LoRA y parámetros opcionales."""
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -202,6 +224,8 @@ def run_video_job(
         payload["cfg"] = float(cfg)
     if image_bytes:
         payload["image_base64"] = _to_jpeg_base64(image_bytes, width=width, height=height)
+    if lora_pairs:
+        payload["lora_pairs"] = _normalize_lora_pairs(lora_pairs)
 
     resp = requests.post(
         f"{base_url}/run",
