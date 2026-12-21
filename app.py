@@ -5,6 +5,7 @@ from datetime import datetime
 import streamlit as st
 from modules.prompt_expander import (
     build_local_prompt,
+    PROFILE_PRESETS,
     STYLE_MAP,
     LIGHTING_MAP,
     SHOT_MAP,
@@ -40,6 +41,8 @@ for key, default in {
     "assembled_link": "",
     "gallery_files": None,
     "is_generating": False,
+    "profile_select": "Personalizado (usar barra lateral)",
+    "auto_save_drive": True,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -69,20 +72,46 @@ def init_drive():
     )
 
 
+def _on_profile_change():
+    """Sincroniza el guardado automático en Drive al cambiar el perfil."""
+    selected = st.session_state.profile_select
+    st.session_state.auto_save_drive = PROFILE_PRESETS[selected]["auto_save_drive"]
+
+
 # --- BARRA LATERAL ---
 with st.sidebar:
     st.title("⚙️ Parámetros")
 
+    profile = st.selectbox(
+        "Perfil de contenido",
+        list(PROFILE_PRESETS.keys()),
+        key="profile_select",
+        on_change=_on_profile_change,
+    )
+    auto_save_drive = st.checkbox(
+        "Guardar automáticamente en Google Drive",
+        key="auto_save_drive",
+    )
+    if not auto_save_drive:
+        st.caption("Modo local: no se subirá nada a Google Drive; solo descarga directa.")
+
+    st.divider()
+
     media_type = st.radio("Formato de salida", ["Imagen", "Video"], horizontal=True)
     aspect_ratio = st.selectbox("Relación de aspecto", list(ASPECT_DIMENSIONS.keys()))
-    style = st.selectbox("Estilo visual", list(STYLE_MAP.keys()))
-    lighting = st.selectbox("Iluminación", list(LIGHTING_MAP.keys()))
-    shot = st.selectbox("Plano / Encuadre", list(SHOT_MAP.keys()))
-    lens = st.selectbox("Lente / Cámara", list(LENS_MAP.keys()))
+
+    use_sidebar_styles = PROFILE_PRESETS[profile]["use_sidebar"]
+    style = st.selectbox("Estilo visual", list(STYLE_MAP.keys()), disabled=not use_sidebar_styles)
+    lighting = st.selectbox("Iluminación", list(LIGHTING_MAP.keys()), disabled=not use_sidebar_styles)
+    shot = st.selectbox("Plano / Encuadre", list(SHOT_MAP.keys()), disabled=not use_sidebar_styles)
+    lens = st.selectbox("Lente / Cámara", list(LENS_MAP.keys()), disabled=not use_sidebar_styles)
 
     camera_motion = "Static"
     use_custom_vid_params = False
     vid_steps = vid_cfg = vid_length = vid_neg = None
+    use_lora = False
+    lora_high = lora_low = ""
+    lora_high_w = lora_low_w = 1.0
 
     if media_type == "Video":
         camera_motion = st.selectbox(
@@ -104,8 +133,21 @@ with st.sidebar:
                 vid_length = st.selectbox("Frames (length)", [49, 65, 81, 97], index=2)
                 vid_neg = st.text_input(
                     "Prompt negativo",
-                    value="static image, frozen frame, blurry, low quality, distorted, watermark",
+                    value=PROFILE_PRESETS[profile]["default_neg"],
+                    key=f"vid_neg_{profile}",
                 )
+
+            st.divider()
+            use_lora = st.checkbox("Usar par LoRA (opcional, Wan2.2)", value=False)
+            if use_lora:
+                st.caption("Los archivos deben existir previamente en el volumen/carpeta LoRA del worker.")
+                lora_high = st.text_input("LoRA high (.safetensors)", placeholder="mi_estilo_high.safetensors")
+                lora_low = st.text_input("LoRA low (.safetensors)", placeholder="mi_estilo_low.safetensors")
+                c_lw1, c_lw2 = st.columns(2)
+                with c_lw1:
+                    lora_high_w = st.slider("Peso high", 0.0, 2.0, 1.0, 0.05)
+                with c_lw2:
+                    lora_low_w = st.slider("Peso low", 0.0, 2.0, 1.0, 0.05)
 
     seed_input = st.number_input(
         "Semilla (0 = aleatoria única)",
@@ -117,8 +159,8 @@ with st.sidebar:
     st.divider()
     st.caption("Estado de módulos")
     st.success("Fase 1: Constructor local ($0)")
-    st.success("Fase 2: Google Drive integrado")
-    st.success("Fase 3: GPU Imagen + Video")
+    st.success("Fase 2: Google Drive opcional")
+    st.success("Fase 3: GPU Imagen + Video + LoRA")
     st.success("Fase 4: Editor / Ensamblador ($0)")
 
 # --- ÁREA PRINCIPAL ---
@@ -179,6 +221,7 @@ with tab_gen:
                     lens=lens,
                     camera_motion=camera_motion,
                     is_i2v=(ref_image_bytes is not None),
+                    profile=profile,
                 )
 
     with col2:
@@ -200,6 +243,8 @@ with tab_gen:
         ):
             if not final_prompt.strip():
                 st.warning("Primero arma o escribe un prompt en el cuadro de arriba.")
+            elif media_type == "Video" and use_lora and (not lora_high.strip() or not lora_low.strip()):
+                st.warning("Completa ambos archivos LoRA ('high' y 'low') o desactiva la casilla.")
             elif media_type == "Imagen":
                 try:
                     st.session_state.is_generating = True
@@ -223,20 +268,25 @@ with tab_gen:
 
                     st.session_state.last_image = img_bytes
 
-                    with st.spinner("Guardando automáticamente en Google Drive..."):
-                        service = init_drive()
-                        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        res = upload_bytes(
-                            service=service,
-                            folder_id=st.secrets["GDRIVE_FOLDER_ID"],
-                            file_bytes=img_bytes,
-                            filename=f"ai_studio_img_{stamp}.png",
-                            mime_type="image/png",
+                    if auto_save_drive:
+                        with st.spinner("Guardando automáticamente en Google Drive..."):
+                            service = init_drive()
+                            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                            res = upload_bytes(
+                                service=service,
+                                folder_id=st.secrets["GDRIVE_FOLDER_ID"],
+                                file_bytes=img_bytes,
+                                filename=f"ai_studio_img_{stamp}.png",
+                                mime_type="image/png",
+                            )
+                            st.session_state.last_drive_link = res.get("webViewLink", "")
+                            st.session_state.gallery_files = None
+                        st.success(f"¡Imagen generada y guardada en tu Google Drive! (Semilla: {seed})")
+                    else:
+                        st.success(
+                            f"¡Imagen lista solo en esta sesión! (Semilla: {seed}) — "
+                            "Descárgala abajo; no se subió a Google Drive."
                         )
-                        st.session_state.last_drive_link = res.get("webViewLink", "")
-                        st.session_state.gallery_files = None
-
-                    st.success(f"¡Imagen generada y guardada en tu Google Drive! (Semilla: {seed})")
                 except KeyError as e:
                     st.error(f"Falta una credencial en Streamlit Secrets: {e}")
                 except Exception as e:
@@ -250,6 +300,16 @@ with tab_gen:
                     width, height = VIDEO_DIMENSIONS[aspect_ratio]
                     seed = random.randint(1, 999_999_999) if seed_input == 0 else int(seed_input)
                     st.session_state.last_seed = seed
+                    lora_pairs = None
+                    if use_lora:
+                        lora_pairs = [
+                            {
+                                "high": lora_high.strip(),
+                                "low": lora_low.strip(),
+                                "high_weight": lora_high_w,
+                                "low_weight": lora_low_w,
+                            }
+                        ]
 
                     with st.spinner(
                         "Encendiendo GPU de video en RunPod (Wan2.2 / LTX)... "
@@ -267,24 +327,30 @@ with tab_gen:
                             length=vid_length if use_custom_vid_params else None,
                             steps=vid_steps if use_custom_vid_params else None,
                             cfg=vid_cfg if use_custom_vid_params else None,
+                            lora_pairs=lora_pairs,
                         )
 
                     st.session_state.last_video = vid_bytes
 
-                    with st.spinner("Guardando video automáticamente en Google Drive..."):
-                        service = init_drive()
-                        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        res = upload_bytes(
-                            service=service,
-                            folder_id=st.secrets["GDRIVE_FOLDER_ID"],
-                            file_bytes=vid_bytes,
-                            filename=f"ai_studio_vid_{stamp}.mp4",
-                            mime_type="video/mp4",
+                    if auto_save_drive:
+                        with st.spinner("Guardando video automáticamente en Google Drive..."):
+                            service = init_drive()
+                            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                            res = upload_bytes(
+                                service=service,
+                                folder_id=st.secrets["GDRIVE_FOLDER_ID"],
+                                file_bytes=vid_bytes,
+                                filename=f"ai_studio_vid_{stamp}.mp4",
+                                mime_type="video/mp4",
+                            )
+                            st.session_state.last_video_link = res.get("webViewLink", "")
+                            st.session_state.gallery_files = None
+                        st.success(f"¡Video generado y guardado en tu Google Drive! (Semilla: {seed})")
+                    else:
+                        st.success(
+                            f"¡Video listo solo en esta sesión! (Semilla: {seed}) — "
+                            "Descárgalo abajo; no se subió a Google Drive."
                         )
-                        st.session_state.last_video_link = res.get("webViewLink", "")
-                        st.session_state.gallery_files = None
-
-                    st.success(f"¡Video generado y guardado en tu Google Drive! (Semilla: {seed})")
                 except KeyError as e:
                     st.error(f"Falta una credencial en Streamlit Secrets: {e}")
                 except Exception as e:
@@ -396,20 +462,22 @@ with tab_editor:
                     )
                 st.session_state.assembled_video = mp4_bytes
 
-                with st.spinner("Subiendo video ensamblado a Google Drive..."):
-                    service = init_drive()
-                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    res = upload_bytes(
-                        service=service,
-                        folder_id=st.secrets["GDRIVE_FOLDER_ID"],
-                        file_bytes=mp4_bytes,
-                        filename=f"ai_studio_ensamblado_{stamp}.mp4",
-                        mime_type="video/mp4",
-                    )
-                    st.session_state.assembled_link = res.get("webViewLink", "")
-                    st.session_state.gallery_files = None
-
-                st.success("¡Video ensamblado y guardado en tu Google Drive!")
+                if auto_save_drive:
+                    with st.spinner("Subiendo video ensamblado a Google Drive..."):
+                        service = init_drive()
+                        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        res = upload_bytes(
+                            service=service,
+                            folder_id=st.secrets["GDRIVE_FOLDER_ID"],
+                            file_bytes=mp4_bytes,
+                            filename=f"ai_studio_ensamblado_{stamp}.mp4",
+                            mime_type="video/mp4",
+                        )
+                        st.session_state.assembled_link = res.get("webViewLink", "")
+                        st.session_state.gallery_files = None
+                    st.success("¡Video ensamblado y guardado en tu Google Drive!")
+                else:
+                    st.success("¡Video ensamblado listo para descarga local! (No se subió a Google Drive).")
             except Exception as e:
                 st.error(f"Error al ensamblar el video: {e}")
 
