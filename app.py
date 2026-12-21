@@ -1,4 +1,6 @@
+import os
 import random
+import re
 from datetime import datetime
 import streamlit as st
 from modules.prompt_expander import (
@@ -19,7 +21,7 @@ from modules.runpod_client import (
     run_comfyui_job,
     run_video_job,
 )
-from modules.video_editor import assemble_media
+from modules.video_editor import assemble_media, extract_last_frame
 
 st.set_page_config(
     page_title="AI Studio Cloud",
@@ -33,8 +35,11 @@ for key, default in {
     "last_drive_link": "",
     "last_video": None,
     "last_video_link": "",
+    "last_seed": None,
     "assembled_video": None,
     "assembled_link": "",
+    "gallery_files": None,
+    "is_generating": False,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -50,12 +55,13 @@ VIDEO_DIMENSIONS = {
     "16:9 (Horizontal)": (832, 480),
     "9:16 (Vertical / Reels)": (480, 832),
     "1:1 (Cuadrado)": (640, 640),
-    "4:5 (Retrato)": (576, 720),
+    "4:5 (Retrato)": (576, 704),
 }
 
 
+@st.cache_resource(ttl=3000)
 def init_drive():
-    """Carga el servicio de Drive usando Streamlit Secrets."""
+    """Carga y cachea el servicio de Drive usando Streamlit Secrets."""
     return get_drive_service(
         client_id=st.secrets["GDRIVE_CLIENT_ID"],
         client_secret=st.secrets["GDRIVE_CLIENT_SECRET"],
@@ -75,6 +81,9 @@ with st.sidebar:
     lens = st.selectbox("Lente / Cámara", list(LENS_MAP.keys()))
 
     camera_motion = "Static"
+    use_custom_vid_params = False
+    vid_steps = vid_cfg = vid_length = vid_neg = None
+
     if media_type == "Video":
         camera_motion = st.selectbox(
             "Movimiento de cámara",
@@ -87,6 +96,23 @@ with st.sidebar:
                 "Static locked-off shot",
             ],
         )
+        with st.expander("Ajustes avanzados de video (opcional)"):
+            use_custom_vid_params = st.checkbox("Enviar parámetros manuales al worker", value=False)
+            if use_custom_vid_params:
+                vid_steps = st.slider("Pasos (steps)", 3, 25, 10)
+                vid_cfg = st.slider("CFG", 1.0, 7.0, 2.0, 0.5)
+                vid_length = st.selectbox("Frames (length)", [49, 65, 81, 97], index=2)
+                vid_neg = st.text_input(
+                    "Prompt negativo",
+                    value="static image, frozen frame, blurry, low quality, distorted, watermark",
+                )
+
+    seed_input = st.number_input(
+        "Semilla (0 = aleatoria única)",
+        min_value=0,
+        value=0,
+        step=1,
+    )
 
     st.divider()
     st.caption("Estado de módulos")
@@ -126,10 +152,19 @@ with tab_gen:
             if uploaded_ref is not None:
                 ref_image_bytes = uploaded_ref.getvalue()
                 st.image(ref_image_bytes, width=220, caption="Imagen base cargada")
-            elif st.session_state.last_image is not None:
-                if st.checkbox("Usar la última imagen generada con FLUX como base"):
-                    ref_image_bytes = st.session_state.last_image
-                    st.image(ref_image_bytes, width=220, caption="Última imagen FLUX")
+            elif st.session_state.last_video is not None and st.checkbox(
+                "Continuar desde el último fotograma del último video (encadenar escena)"
+            ):
+                try:
+                    ref_image_bytes = extract_last_frame(st.session_state.last_video)
+                    st.image(ref_image_bytes, width=220, caption="Último fotograma del video anterior")
+                except Exception as e:
+                    st.warning(f"No se pudo extraer el último fotograma: {e}")
+            elif st.session_state.last_image is not None and st.checkbox(
+                "Usar la última imagen generada con FLUX como base"
+            ):
+                ref_image_bytes = st.session_state.last_image
+                st.image(ref_image_bytes, width=220, caption="Última imagen FLUX")
 
         if st.button("🛠️ Armar guion técnico ($0)", type="primary", use_container_width=True):
             if not raw_idea.strip():
@@ -143,6 +178,7 @@ with tab_gen:
                     shot=shot,
                     lens=lens,
                     camera_motion=camera_motion,
+                    is_i2v=(ref_image_bytes is not None),
                 )
 
     with col2:
@@ -153,17 +189,24 @@ with tab_gen:
             key="editable_prompt",
         )
 
+        if final_prompt and re.search(r"[áéíóúÁÉÍÓÚñÑ¿¡]", final_prompt):
+            st.warning("El prompt contiene caracteres en español. Tradúcelo a inglés antes de gastar GPU.")
+
         if st.button(
             f"🚀 Generar {media_type} en GPU",
             type="primary",
             use_container_width=True,
+            disabled=st.session_state.is_generating,
         ):
             if not final_prompt.strip():
                 st.warning("Primero arma o escribe un prompt en el cuadro de arriba.")
             elif media_type == "Imagen":
                 try:
+                    st.session_state.is_generating = True
+                    st.session_state.last_drive_link = ""
                     width, height = ASPECT_DIMENSIONS[aspect_ratio]
-                    seed = random.randint(1, 999_999_999)
+                    seed = random.randint(1, 999_999_999) if seed_input == 0 else int(seed_input)
+                    st.session_state.last_seed = seed
                     workflow = build_flux_workflow(
                         prompt=final_prompt,
                         width=width,
@@ -191,19 +234,25 @@ with tab_gen:
                             mime_type="image/png",
                         )
                         st.session_state.last_drive_link = res.get("webViewLink", "")
+                        st.session_state.gallery_files = None
 
-                    st.success("¡Imagen generada y guardada en tu Google Drive!")
+                    st.success(f"¡Imagen generada y guardada en tu Google Drive! (Semilla: {seed})")
                 except KeyError as e:
                     st.error(f"Falta una credencial en Streamlit Secrets: {e}")
                 except Exception as e:
                     st.error(f"Error durante la generación de imagen: {e}")
+                finally:
+                    st.session_state.is_generating = False
             else:
                 try:
+                    st.session_state.is_generating = True
+                    st.session_state.last_video_link = ""
                     width, height = VIDEO_DIMENSIONS[aspect_ratio]
-                    seed = random.randint(1, 999_999_999)
+                    seed = random.randint(1, 999_999_999) if seed_input == 0 else int(seed_input)
+                    st.session_state.last_seed = seed
 
                     with st.spinner(
-                        "Encendiendo GPU de video en RunPod (Wan2.2)... "
+                        "Encendiendo GPU de video en RunPod (Wan2.2 / LTX)... "
                         "Esto puede tardar entre 1 y 3 minutos."
                     ):
                         vid_bytes = run_video_job(
@@ -214,6 +263,10 @@ with tab_gen:
                             width=width,
                             height=height,
                             seed=seed,
+                            negative_prompt=vid_neg if use_custom_vid_params else None,
+                            length=vid_length if use_custom_vid_params else None,
+                            steps=vid_steps if use_custom_vid_params else None,
+                            cfg=vid_cfg if use_custom_vid_params else None,
                         )
 
                     st.session_state.last_video = vid_bytes
@@ -229,12 +282,18 @@ with tab_gen:
                             mime_type="video/mp4",
                         )
                         st.session_state.last_video_link = res.get("webViewLink", "")
+                        st.session_state.gallery_files = None
 
-                    st.success("¡Video generado y guardado en tu Google Drive!")
+                    st.success(f"¡Video generado y guardado en tu Google Drive! (Semilla: {seed})")
                 except KeyError as e:
                     st.error(f"Falta una credencial en Streamlit Secrets: {e}")
                 except Exception as e:
                     st.error(f"Error durante la generación de video: {e}")
+                finally:
+                    st.session_state.is_generating = False
+
+        if st.session_state.last_seed is not None:
+            st.caption(f"Última semilla usada: `{st.session_state.last_seed}`")
 
     if st.session_state.last_image:
         st.divider()
@@ -292,7 +351,7 @@ with tab_editor:
         accept_multiple_files=True,
     )
 
-    c_ed1, c_ed2 = st.columns(2)
+    c_ed1, c_ed2, c_ed3 = st.columns([2, 2, 1])
     with c_ed1:
         out_format = st.selectbox(
             "Formato del video final",
@@ -300,6 +359,18 @@ with tab_editor:
         )
     with c_ed2:
         img_secs = st.slider("Duración de cada foto (segundos)", 1.0, 10.0, 3.0, 0.5)
+    with c_ed3:
+        enable_ken_burns = st.checkbox("Zoom suave en fotos", value=True)
+
+    c_au1, c_au2 = st.columns([2, 1])
+    with c_au1:
+        bg_music = st.file_uploader(
+            "Música o audio de fondo (opcional):",
+            type=["mp3", "wav", "m4a"],
+            key="editor_music",
+        )
+    with c_au2:
+        music_vol = st.slider("Volumen de fondo", 0.05, 1.0, 0.25, 0.05) if bg_music else 0.25
 
     RES_MAP = {
         "16:9 Horizontal (1280x720)": (1280, 720),
@@ -312,11 +383,16 @@ with tab_editor:
 
         if st.button("🎬 Ensamblar video final ($0)", type="primary", use_container_width=True):
             try:
+                st.session_state.assembled_link = ""
                 with st.spinner("Ensamblando fotos y clips en un nuevo MP4..."):
                     mp4_bytes = assemble_media(
                         uploaded_files=uploaded_media,
                         image_duration=img_secs,
                         resolution=RES_MAP[out_format],
+                        ken_burns=enable_ken_burns,
+                        music_bytes=bg_music.getvalue() if bg_music else None,
+                        music_ext=os.path.splitext(bg_music.name)[1].lower() if bg_music else ".mp3",
+                        music_volume=music_vol,
                     )
                 st.session_state.assembled_video = mp4_bytes
 
@@ -331,6 +407,7 @@ with tab_editor:
                         mime_type="video/mp4",
                     )
                     st.session_state.assembled_link = res.get("webViewLink", "")
+                    st.session_state.gallery_files = None
 
                 st.success("¡Video ensamblado y guardado en tu Google Drive!")
             except Exception as e:
@@ -387,22 +464,28 @@ with tab_drive:
                     filename=f"prueba_conexion_{stamp}.txt",
                     mime_type="text/plain",
                 )
+                st.session_state.gallery_files = None
                 st.success(f"Subido correctamente: [{res['name']}]({res['webViewLink']})")
             except Exception as e:
                 st.error(f"Error al subir archivo: {e}")
 
     st.divider()
     if st.button("🔄 Actualizar galería"):
+        st.session_state.gallery_files = None
         st.rerun()
 
     try:
-        service = init_drive()
-        files = list_gallery(service, st.secrets["GDRIVE_FOLDER_ID"])
+        if st.session_state.gallery_files is None:
+            service = init_drive()
+            st.session_state.gallery_files = list_gallery(service, st.secrets["GDRIVE_FOLDER_ID"])
+
+        files = st.session_state.gallery_files
         if not files:
             st.info("La carpeta está vacía. Genera tu primera imagen o video para verlo aquí.")
         else:
             for f in files:
-                st.markdown(f"- **[{f['name']}]({f['webViewLink']})** (`{f['mimeType']}`)")
+                size_mb = round(int(f.get("size", 0)) / (1024**2), 2)
+                st.markdown(f"- **[{f['name']}]({f['webViewLink']})** (`{f['mimeType']}`, {size_mb} MB)")
     except KeyError:
         st.warning("Configura las 4 claves `GDRIVE_*` en Secrets para activar la galería.")
     except Exception as e:
