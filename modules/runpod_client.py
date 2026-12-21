@@ -4,16 +4,25 @@ import base64
 import requests
 from PIL import Image, ImageOps
 
+RESAMPLE_LANCZOS = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
 
-def build_flux_workflow(prompt: str, width: int = 1024, height: int = 1024, seed: int = 42) -> dict:
+
+def build_flux_workflow(
+    prompt: str,
+    width: int = 1024,
+    height: int = 1024,
+    seed: int = 42,
+    steps: int = 20,
+    cfg: float = 3.5,
+) -> dict:
     """Flujo base de ComfyUI para generación de imágenes (FLUX / Checkpoint estándar)."""
     return {
         "3": {
             "class_type": "KSampler",
             "inputs": {
                 "seed": seed,
-                "steps": 20,
-                "cfg": 3.5,
+                "steps": steps,
+                "cfg": cfg,
                 "sampler_name": "euler",
                 "scheduler": "simple",
                 "denoise": 1,
@@ -50,6 +59,38 @@ def build_flux_workflow(prompt: str, width: int = 1024, height: int = 1024, seed
     }
 
 
+def _poll_job(base_url: str, job_id: str, headers: dict, timeout_sec: int, interval_sec: int) -> dict:
+    """Consulta el estado de un job con reintentos breves ante microcortes de red."""
+    start = time.time()
+    consecutive_errors = 0
+
+    while time.time() - start < timeout_sec:
+        try:
+            status_resp = requests.get(f"{base_url}/status/{job_id}", headers=headers, timeout=30)
+            status_resp.raise_for_status()
+            data = status_resp.json()
+            consecutive_errors = 0
+        except requests.RequestException:
+            consecutive_errors += 1
+            if consecutive_errors >= 5:
+                raise RuntimeError(
+                    f"Se perdió conexión consultando el job {job_id} en RunPod; "
+                    "revisa su estado en el panel para no lanzarlo dos veces."
+                )
+            time.sleep(interval_sec)
+            continue
+
+        status = data.get("status")
+        if status == "COMPLETED":
+            return data
+        if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
+            raise RuntimeError(f"El trabajo en RunPod falló ({status}, job={job_id}): {data.get('error')}")
+
+        time.sleep(interval_sec)
+
+    raise TimeoutError(f"RunPod tardó demasiado (timeout alcanzado, job={job_id}).")
+
+
 def run_comfyui_job(
     api_key: str,
     endpoint_id: str,
@@ -72,32 +113,18 @@ def run_comfyui_job(
     resp.raise_for_status()
     job_id = resp.json()["id"]
 
-    start = time.time()
-    while time.time() - start < timeout_sec:
-        status_resp = requests.get(f"{base_url}/status/{job_id}", headers=headers, timeout=30)
-        status_resp.raise_for_status()
-        data = status_resp.json()
-        status = data.get("status")
-
-        if status == "COMPLETED":
-            output = data.get("output", {})
-            images = output.get("images") or output.get("message")
-            if isinstance(images, list) and images:
-                first = images[0]
-                if isinstance(first, dict) and "data" in first:
-                    return base64.b64decode(first["data"])
-                if isinstance(first, str) and first.startswith("http"):
-                    return requests.get(first, timeout=60).content
-            if isinstance(output.get("message"), str):
-                return base64.b64decode(output["message"])
-            raise ValueError(f"Formato de salida inesperado de RunPod: {output}")
-
-        if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
-            raise RuntimeError(f"El trabajo en RunPod falló ({status}): {data.get('error')}")
-
-        time.sleep(3)
-
-    raise TimeoutError("RunPod tardó demasiado en responder (timeout alcanzado).")
+    data = _poll_job(base_url, job_id, headers, timeout_sec=timeout_sec, interval_sec=3)
+    output = data.get("output", {})
+    images = output.get("images") or output.get("message")
+    if isinstance(images, list) and images:
+        first = images[0]
+        if isinstance(first, dict) and "data" in first:
+            return base64.b64decode(first["data"])
+        if isinstance(first, str) and first.startswith("http"):
+            return requests.get(first, timeout=60).content
+    if isinstance(output.get("message"), str):
+        return base64.b64decode(output["message"])
+    raise ValueError(f"Formato de salida inesperado de RunPod: {str(output)[:300]}")
 
 
 def _decode_video_output(output) -> bytes:
@@ -124,17 +151,17 @@ def _decode_video_output(output) -> bytes:
                     return requests.get(first, timeout=120).content
                 return base64.b64decode(first.split(",")[-1])
 
-    raise ValueError(f"Formato de salida de video no reconocido: {output}")
+    raise ValueError(f"Formato de salida de video no reconocido: {str(output)[:300]}")
 
 
-def _to_jpeg_base64(image_bytes: bytes) -> str:
-    """Convierte cualquier imagen (PNG/JPG/WEBP) a JPEG RGB en base64 puro (sin prefijo data:)."""
-    with Image.open(io.BytesIO(image_bytes)) as img:
-        img = ImageOps.exif_transpose(img)
-        if img.mode != "RGB":
-            img = img.convert("RGB")
+def _to_jpeg_base64(image_bytes: bytes, width: int = None, height: int = None) -> str:
+    """Convierte a JPEG RGB en base64 puro (sin prefijo data:) y ajusta al aspecto destino."""
+    with Image.open(io.BytesIO(image_bytes)) as raw:
+        img = ImageOps.exif_transpose(raw).convert("RGB")
+        if width and height:
+            img = ImageOps.fit(img, (width, height), method=RESAMPLE_LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=95)
+        img.save(buf, format="JPEG", quality=90)
         return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
@@ -147,8 +174,12 @@ def run_video_job(
     height: int = 480,
     seed: int = 42,
     timeout_sec: int = 600,
+    negative_prompt: str = None,
+    length: int = None,
+    steps: int = None,
+    cfg: float = None,
 ) -> bytes:
-    """Envía un trabajo de video al endpoint LTX/Wan2.2 usando base64 puro y valores internos del worker."""
+    """Envía un trabajo de video al endpoint LTX/Wan2.2 con base64 puro y parámetros opcionales."""
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -161,8 +192,16 @@ def run_video_job(
         "height": height,
         "seed": seed,
     }
+    if negative_prompt and negative_prompt.strip():
+        payload["negative_prompt"] = negative_prompt.strip()
+    if length is not None:
+        payload["length"] = int(length)
+    if steps is not None:
+        payload["steps"] = int(steps)
+    if cfg is not None:
+        payload["cfg"] = float(cfg)
     if image_bytes:
-        payload["image_base64"] = _to_jpeg_base64(image_bytes)
+        payload["image_base64"] = _to_jpeg_base64(image_bytes, width=width, height=height)
 
     resp = requests.post(
         f"{base_url}/run",
@@ -173,19 +212,5 @@ def run_video_job(
     resp.raise_for_status()
     job_id = resp.json()["id"]
 
-    start = time.time()
-    while time.time() - start < timeout_sec:
-        status_resp = requests.get(f"{base_url}/status/{job_id}", headers=headers, timeout=30)
-        status_resp.raise_for_status()
-        data = status_resp.json()
-        status = data.get("status")
-
-        if status == "COMPLETED":
-            return _decode_video_output(data.get("output"))
-
-        if status in ("FAILED", "CANCELLED", "TIMED_OUT"):
-            raise RuntimeError(f"El trabajo de video falló ({status}): {data.get('error')}")
-
-        time.sleep(5)
-
-    raise TimeoutError("RunPod tardó demasiado en generar el video (timeout de 10 min).")
+    data = _poll_job(base_url, job_id, headers, timeout_sec=timeout_sec, interval_sec=5)
+    return _decode_video_output(data.get("output"))
