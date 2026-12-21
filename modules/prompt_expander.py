@@ -39,22 +39,38 @@ def build_local_prompt(
     shot: str,
     lens: str,
     camera_motion: str = "Static",
+    is_i2v: bool = False,
 ) -> str:
     """Ensambla un prompt técnico estructurado localmente sin APIs externas."""
-    parts = [idea.strip()]
+    clean_idea = idea.strip()
 
-    if shot in SHOT_MAP:
-        parts.append(SHOT_MAP[shot])
-    if lens in LENS_MAP:
-        parts.append(LENS_MAP[lens])
-    if lighting in LIGHTING_MAP:
-        parts.append(LIGHTING_MAP[lighting])
+    if style == "Estilo libre (solo mi descripción)":
+        if media_type == "Video" and camera_motion:
+            if camera_motion.lower().startswith("static"):
+                return f"{clean_idea}, static locked-off camera, natural subject motion"
+            return f"{clean_idea}, camera movement: {camera_motion}, smooth fluid motion"
+        return clean_idea
+
+    parts = [clean_idea]
+
+    # En Imagen -> Video evitamos sobreescribir encuadre/lente/luz de la foto original
+    if not is_i2v:
+        if shot in SHOT_MAP:
+            parts.append(SHOT_MAP[shot])
+        if lens in LENS_MAP:
+            parts.append(LENS_MAP[lens])
+        if lighting in LIGHTING_MAP:
+            parts.append(LIGHTING_MAP[lighting])
+
     if style in STYLE_MAP and STYLE_MAP[style]:
         parts.append(STYLE_MAP[style])
 
     if media_type == "Video" and camera_motion:
-        parts.append(f"camera movement: {camera_motion}, smooth fluid motion, 24fps cinematic video")
+        if camera_motion.lower().startswith("static"):
+            parts.append("static locked-off camera, natural realistic motion, 24fps cinematic video")
+        else:
+            parts.append(f"camera movement: {camera_motion}, smooth fluid motion, 24fps cinematic video")
     else:
-        parts.append("masterpiece, high detail, sharp focus")
+        parts.append("high detail, sharp focus")
 
     return ", ".join([p for p in parts if p])
