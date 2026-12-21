@@ -1,3 +1,30 @@
+PROFILE_PRESETS = {
+    "Personalizado (usar barra lateral)": {
+        "suffix": "",
+        "auto_save_drive": True,
+        "use_sidebar": True,
+        "default_neg": "static image, frozen frame, blurry, low quality, distorted, watermark",
+    },
+    "Market Radar (Fintech / SaaS)": {
+        "suffix": "clean modern fintech aesthetic, sleek dark studio lighting, high-contrast minimal UI accents, crisp sharp focus, commercial corporate production",
+        "auto_save_drive": True,
+        "use_sidebar": False,
+        "default_neg": "cluttered, blurry, cartoonish, distorted text, low resolution, watermark",
+    },
+    "Ingeniería mecánica (Taller / Técnico)": {
+        "suffix": "authentic automotive workshop lighting, crisp metallic textures, documentary engineering photography, realistic oil and metal details, sharp focus",
+        "auto_save_drive": True,
+        "use_sidebar": False,
+        "default_neg": "cgi look, plastic texture, blurry, warped gears, extra parts, watermark",
+    },
+    "Libre (solo mi descripción)": {
+        "suffix": "",
+        "auto_save_drive": False,
+        "use_sidebar": False,
+        "default_neg": "static image, frozen frame, blurry, low quality, distorted, watermark",
+    },
+}
+
 STYLE_MAP = {
     "Fotorrealista / Cine 35mm": "35mm film photography, cinematic color grading, natural skin texture, film grain, shot on Arri Alexa",
     "Hiperrealista / Raw Photo": "raw photo, hyperrealistic, 8k UHD, sharp focus, intricate details, DSLR, unedited realistic texture",
@@ -40,9 +67,31 @@ def build_local_prompt(
     lens: str,
     camera_motion: str = "Static",
     is_i2v: bool = False,
+    profile: str = "Personalizado (usar barra lateral)",
 ) -> str:
     """Ensambla un prompt técnico estructurado localmente sin APIs externas."""
     clean_idea = idea.strip()
+    preset = PROFILE_PRESETS.get(profile, PROFILE_PRESETS["Personalizado (usar barra lateral)"])
+
+    if profile == "Libre (solo mi descripción)":
+        if media_type == "Video" and camera_motion:
+            if camera_motion.lower().startswith("static"):
+                return f"{clean_idea}, static locked-off camera"
+            return f"{clean_idea}, camera movement: {camera_motion}, smooth fluid motion"
+        return clean_idea
+
+    if not preset["use_sidebar"]:
+        parts = [clean_idea]
+        if preset["suffix"]:
+            parts.append(preset["suffix"])
+        if media_type == "Video" and camera_motion:
+            if camera_motion.lower().startswith("static"):
+                parts.append("static locked-off camera, natural realistic motion, 24fps")
+            else:
+                parts.append(f"camera movement: {camera_motion}, smooth fluid motion, 24fps")
+        else:
+            parts.append("high detail, sharp focus")
+        return ", ".join([p for p in parts if p])
 
     if style == "Estilo libre (solo mi descripción)":
         if media_type == "Video" and camera_motion:
