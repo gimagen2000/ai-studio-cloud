@@ -13,6 +13,7 @@ RESAMPLE_LANCZOS = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else
 RESAMPLE_BICUBIC = Image.Resampling.BICUBIC if hasattr(Image, "Resampling") else Image.BICUBIC
 
 from moviepy.editor import (
+    AudioClip,
     AudioFileClip,
     CompositeAudioClip,
     ImageClip,
@@ -21,6 +22,16 @@ from moviepy.editor import (
     afx,
     concatenate_videoclips,
 )
+
+
+def _make_silent_audio(duration: float, fps: int = 44100) -> AudioClip:
+    """Crea una pista de silencio estéreo para evitar errores al mezclar fotos con clips con audio."""
+    def make_frame(t):
+        if np.ndim(t) == 0:
+            return np.zeros(2, dtype=np.float32)
+        return np.zeros((len(t), 2), dtype=np.float32)
+
+    return AudioClip(make_frame, duration=duration, fps=fps)
 
 
 def _load_rgb_fitted(image_path: str, target_w: int, target_h: int, scale_margin: float = 1.0) -> Image.Image:
@@ -139,6 +150,17 @@ def assemble_media(
 
         if not clips:
             raise ValueError("No se encontraron archivos de imagen o video válidos.")
+
+        if any(c.audio is not None for c in clips):
+            normalized = []
+            for c in clips:
+                if c.audio is None:
+                    silent = _make_silent_audio(c.duration)
+                    raw_clips.append(silent)
+                    normalized.append(c.set_audio(silent))
+                else:
+                    normalized.append(c)
+            clips = normalized
 
         final_video = concatenate_videoclips(clips, method="compose")
 
