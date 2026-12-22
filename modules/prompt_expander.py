@@ -7,12 +7,14 @@ PROFILE_PRESETS = {
     },
     "Market Radar (Fintech / SaaS)": {
         "suffix": "clean modern fintech aesthetic, sleek dark studio lighting, high-contrast minimal UI accents, crisp sharp focus, commercial corporate production",
+        "i2v_suffix": "clean modern fintech aesthetic, crisp sharp focus, commercial corporate production",
         "auto_save_drive": True,
         "use_sidebar": False,
         "default_neg": "cluttered, blurry, cartoonish, distorted text, low resolution, watermark",
     },
     "Ingeniería mecánica (Taller / Técnico)": {
         "suffix": "authentic automotive workshop lighting, crisp metallic textures, documentary engineering photography, realistic oil and metal details, sharp focus",
+        "i2v_suffix": "documentary engineering photography, sharp focus",
         "auto_save_drive": True,
         "use_sidebar": False,
         "default_neg": "cgi look, plastic texture, blurry, warped gears, extra parts, watermark",
@@ -81,19 +83,21 @@ def build_local_prompt(
     profile: str = "Personalizado (usar barra lateral)",
 ) -> str:
     """Ensambla un prompt técnico estructurado localmente sin APIs externas."""
-    clean_idea = idea.strip().rstrip(" ,.")
+    clean_idea = (idea or "").strip().rstrip(" ,.")
     preset = PROFILE_PRESETS.get(profile, PROFILE_PRESETS["Personalizado (usar barra lateral)"])
 
     if profile == "Libre (solo mi descripción)":
         if media_type == "Video":
             cam_clause = _format_camera_clause(camera_motion, cinematic_tail=False)
-            return f"{clean_idea}, {cam_clause}" if cam_clause else clean_idea
+            return ", ".join(p for p in (clean_idea, cam_clause) if p)
         return clean_idea
 
     if not preset["use_sidebar"]:
         parts = [clean_idea]
-        if preset["suffix"]:
-            parts.append(preset["suffix"])
+        # En Imagen -> Video se usa la versión sin iluminación ni texturas nuevas
+        suffix = preset.get("i2v_suffix", preset["suffix"]) if is_i2v else preset["suffix"]
+        if suffix:
+            parts.append(suffix)
         if media_type == "Video":
             cam_clause = _format_camera_clause(camera_motion, cinematic_tail=True)
             if cam_clause:
@@ -105,7 +109,7 @@ def build_local_prompt(
     if style == "Estilo libre (solo mi descripción)":
         if media_type == "Video":
             cam_clause = _format_camera_clause(camera_motion, cinematic_tail=False)
-            return f"{clean_idea}, {cam_clause}" if cam_clause else clean_idea
+            return ", ".join(p for p in (clean_idea, cam_clause) if p)
         return clean_idea
 
     parts = [clean_idea]
