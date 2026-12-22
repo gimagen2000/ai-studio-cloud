@@ -57,6 +57,17 @@ LENS_MAP = {
     "24mm (Gran angular)": "24mm wide-angle lens, deep focus, dynamic perspective",
 }
 
+NO_CAMERA_MOTION = "Según mi prompt (no añadir)"
+
+
+def _format_camera_clause(camera_motion: str, cinematic_tail: bool = True) -> str:
+    """Devuelve la instrucción de cámara solo si el usuario eligió una explícitamente."""
+    if not camera_motion or camera_motion == NO_CAMERA_MOTION:
+        return ""
+    if camera_motion.lower().startswith("static"):
+        return "static locked-off camera, natural realistic subject motion" + (", 24fps" if cinematic_tail else "")
+    return f"camera movement: {camera_motion}, smooth fluid motion" + (", 24fps" if cinematic_tail else "")
+
 
 def build_local_prompt(
     idea: str,
@@ -65,39 +76,36 @@ def build_local_prompt(
     lighting: str,
     shot: str,
     lens: str,
-    camera_motion: str = "Static",
+    camera_motion: str = NO_CAMERA_MOTION,
     is_i2v: bool = False,
     profile: str = "Personalizado (usar barra lateral)",
 ) -> str:
     """Ensambla un prompt técnico estructurado localmente sin APIs externas."""
-    clean_idea = idea.strip()
+    clean_idea = idea.strip().rstrip(" ,.")
     preset = PROFILE_PRESETS.get(profile, PROFILE_PRESETS["Personalizado (usar barra lateral)"])
 
     if profile == "Libre (solo mi descripción)":
-        if media_type == "Video" and camera_motion:
-            if camera_motion.lower().startswith("static"):
-                return f"{clean_idea}, static locked-off camera"
-            return f"{clean_idea}, camera movement: {camera_motion}, smooth fluid motion"
+        if media_type == "Video":
+            cam_clause = _format_camera_clause(camera_motion, cinematic_tail=False)
+            return f"{clean_idea}, {cam_clause}" if cam_clause else clean_idea
         return clean_idea
 
     if not preset["use_sidebar"]:
         parts = [clean_idea]
         if preset["suffix"]:
             parts.append(preset["suffix"])
-        if media_type == "Video" and camera_motion:
-            if camera_motion.lower().startswith("static"):
-                parts.append("static locked-off camera, natural realistic motion, 24fps")
-            else:
-                parts.append(f"camera movement: {camera_motion}, smooth fluid motion, 24fps")
+        if media_type == "Video":
+            cam_clause = _format_camera_clause(camera_motion, cinematic_tail=True)
+            if cam_clause:
+                parts.append(cam_clause)
         else:
             parts.append("high detail, sharp focus")
         return ", ".join([p for p in parts if p])
 
     if style == "Estilo libre (solo mi descripción)":
-        if media_type == "Video" and camera_motion:
-            if camera_motion.lower().startswith("static"):
-                return f"{clean_idea}, static locked-off camera, natural subject motion"
-            return f"{clean_idea}, camera movement: {camera_motion}, smooth fluid motion"
+        if media_type == "Video":
+            cam_clause = _format_camera_clause(camera_motion, cinematic_tail=False)
+            return f"{clean_idea}, {cam_clause}" if cam_clause else clean_idea
         return clean_idea
 
     parts = [clean_idea]
@@ -114,11 +122,10 @@ def build_local_prompt(
     if style in STYLE_MAP and STYLE_MAP[style]:
         parts.append(STYLE_MAP[style])
 
-    if media_type == "Video" and camera_motion:
-        if camera_motion.lower().startswith("static"):
-            parts.append("static locked-off camera, natural realistic motion, 24fps cinematic video")
-        else:
-            parts.append(f"camera movement: {camera_motion}, smooth fluid motion, 24fps cinematic video")
+    if media_type == "Video":
+        cam_clause = _format_camera_clause(camera_motion, cinematic_tail=True)
+        if cam_clause:
+            parts.append(cam_clause)
     else:
         parts.append("high detail, sharp focus")
 
