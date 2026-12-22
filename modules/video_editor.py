@@ -198,16 +198,16 @@ def assemble_media(
             "ffmpeg_params": ["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
             "logger": None,
         }
-        if final_video.audio is not None:
-            write_kwargs.update(
-                audio=True,
-                audio_codec="aac",
-                audio_fps=44100,
-                temp_audiofile=out_path + ".m4a",
-                remove_temp=True,
-            )
-        else:
-            write_kwargs["audio"] = False
+        elif ext in (".mp4", ".mov", ".webm", ".mkv"):
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
+        fixed_path = tmp.name
+    temp_paths.append(fixed_path)
+    _normalize_video(tmp_path, fixed_path)
+    raw_clip = VideoFileClip(fixed_path)
+    raw_clips.append(raw_clip)
+    clips.append(_fit_clip(raw_clip, target_w, target_h))
+else:
+    raise ValueError(f"Formato no soportado: {uf.name}")
 
         final_video.write_videofile(out_path, **write_kwargs)
 
