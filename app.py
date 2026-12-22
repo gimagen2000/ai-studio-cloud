@@ -33,7 +33,7 @@ st.set_page_config(
 
 for key, default in {
     "editable_prompt": "",
-    "last_built_idea": "",
+    "last_built_signature": None,
     "last_image": None,
     "last_drive_link": "",
     "last_video": None,
@@ -74,11 +74,51 @@ def init_drive():
     )
 
 
+def save_to_drive(data: bytes, prefix: str, ext: str, mime: str) -> str:
+    """Sube a Drive sin dar por fallida la generación si solo falla la subida."""
+    try:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        res = upload_bytes(
+            service=init_drive(),
+            folder_id=st.secrets["GDRIVE_FOLDER_ID"],
+            file_bytes=data,
+            filename=f"{prefix}_{stamp}.{ext}",
+            mime_type=mime,
+        )
+        st.session_state.gallery_files = None
+        return res.get("webViewLink", "")
+    except Exception as e:
+        st.warning(
+            f"El archivo se creó, pero no se pudo subir a Drive: {e}. "
+            "Descárgalo abajo; no hace falta generarlo de nuevo."
+        )
+        return ""
+
+
+def missing_secrets(*keys: str) -> list:
+    return [k for k in keys if k not in st.secrets]
+
+
 def _on_profile_change():
     """Sincroniza el guardado automático en Drive al cambiar el perfil."""
     selected = st.session_state.profile_select
     st.session_state.auto_save_drive = PROFILE_PRESETS[selected]["auto_save_drive"]
 
+
+# --- ACCESO (se activa solo si defines APP_PASSWORD en Secrets) ---
+try:
+    app_password = st.secrets.get("APP_PASSWORD", "")
+except FileNotFoundError:
+    app_password = ""
+
+if app_password and not st.session_state.get("authenticated"):
+    typed = st.text_input("Contraseña", type="password")
+    if typed == app_password:
+        st.session_state.authenticated = True
+        st.rerun()
+    if typed:
+        st.error("Contraseña incorrecta.")
+    st.stop()
 
 # --- BARRA LATERAL ---
 with st.sidebar:
@@ -214,6 +254,11 @@ with tab_gen:
             if ref_image_bytes is not None and use_sidebar_styles:
                 st.caption("En Imagen → Video se conservan el encuadre, lente e iluminación de tu foto original.")
 
+        prompt_signature = (
+            raw_idea.strip(), media_type, style, lighting, shot, lens,
+            camera_motion, ref_image_bytes is not None, profile,
+        )
+
         if st.button("🛠️ Armar guion técnico ($0)", type="primary", use_container_width=True):
             if not raw_idea.strip():
                 st.warning("Escribe primero la escena base.")
@@ -229,7 +274,7 @@ with tab_gen:
                     is_i2v=(ref_image_bytes is not None),
                     profile=profile,
                 )
-                st.session_state.last_built_idea = raw_idea.strip()
+                st.session_state.last_built_signature = prompt_signature
 
     with col2:
         st.subheader("2. Prompt maestro (editable)")
@@ -240,12 +285,13 @@ with tab_gen:
         )
 
         if (
-            raw_idea.strip()
-            and st.session_state.editable_prompt.strip()
-            and st.session_state.last_built_idea != raw_idea.strip()
+            st.session_state.editable_prompt.strip()
+            and st.session_state.last_built_signature is not None
+            and st.session_state.last_built_signature != prompt_signature
         ):
             st.info(
-                "Editaste 'Tu escena base'. Pulsa **Armar guion técnico ($0)** si quieres actualizar el prompt maestro antes de generar."
+                "Cambiaste la escena o algún ajuste. Pulsa **Armar guion técnico ($0)** "
+                "para actualizar el prompt maestro antes de generar."
             )
 
         if final_prompt and re.search(r"[áéíóúÁÉÍÓÚñÑ¿¡]", final_prompt):
@@ -260,6 +306,11 @@ with tab_gen:
                 st.warning("Primero arma o escribe un prompt en el cuadro de arriba.")
             elif media_type == "Video" and use_lora and (not lora_high.strip() or not lora_low.strip()):
                 st.warning("Completa ambos archivos LoRA ('high' y 'low') o desactiva la casilla.")
+            elif missing := missing_secrets(
+                "RUNPOD_API_KEY",
+                "RUNPOD_ENDPOINT_ID" if media_type == "Imagen" else "RUNPOD_VIDEO_ENDPOINT_ID",
+            ):
+                st.error(f"Faltan credenciales en Streamlit Secrets: {', '.join(missing)}")
             elif media_type == "Imagen":
                 try:
                     st.session_state.last_drive_link = ""
@@ -287,25 +338,12 @@ with tab_gen:
 
                     if auto_save_drive:
                         with st.spinner("Guardando automáticamente en Google Drive..."):
-                            service = init_drive()
-                            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                            res = upload_bytes(
-                                service=service,
-                                folder_id=st.secrets["GDRIVE_FOLDER_ID"],
-                                file_bytes=img_bytes,
-                                filename=f"ai_studio_img_{stamp}.png",
-                                mime_type="image/png",
+                            st.session_state.last_drive_link = save_to_drive(
+                                img_bytes, "ai_studio_img", "png", "image/png"
                             )
-                            st.session_state.last_drive_link = res.get("webViewLink", "")
-                            st.session_state.gallery_files = None
-                        st.success(f"¡Imagen generada y guardada en tu Google Drive! (Semilla: {seed})")
-                    else:
-                        st.success(
-                            f"¡Imagen lista solo en esta sesión! (Semilla: {seed}) — "
-                            "Descárgala abajo; no se subió a Google Drive."
-                        )
-                except KeyError as e:
-                    st.error(f"Falta una credencial en Streamlit Secrets: {e}")
+
+                    saved = " y guardada en tu Google Drive" if st.session_state.last_drive_link else ""
+                    st.success(f"¡Imagen generada{saved}! (Semilla: {seed})")
                 except Exception as e:
                     st.error(f"Error durante la generación de imagen: {e}")
             else:
@@ -358,25 +396,12 @@ with tab_gen:
 
                     if auto_save_drive:
                         with st.spinner("Guardando video automáticamente en Google Drive..."):
-                            service = init_drive()
-                            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                            res = upload_bytes(
-                                service=service,
-                                folder_id=st.secrets["GDRIVE_FOLDER_ID"],
-                                file_bytes=vid_bytes,
-                                filename=f"ai_studio_vid_{stamp}.mp4",
-                                mime_type="video/mp4",
+                            st.session_state.last_video_link = save_to_drive(
+                                vid_bytes, "ai_studio_vid", "mp4", "video/mp4"
                             )
-                            st.session_state.last_video_link = res.get("webViewLink", "")
-                            st.session_state.gallery_files = None
-                        st.success(f"¡Video generado y guardado en tu Google Drive! (Semilla: {seed})")
-                    else:
-                        st.success(
-                            f"¡Video listo solo en esta sesión! (Semilla: {seed}) — "
-                            "Descárgala abajo; no se subió a Google Drive."
-                        )
-                except KeyError as e:
-                    st.error(f"Falta una credencial en Streamlit Secrets: {e}")
+
+                    saved = " y guardado en tu Google Drive" if st.session_state.last_video_link else ""
+                    st.success(f"¡Video generado{saved}! (Semilla: {seed})")
                 except Exception as e:
                     st.error(f"Error durante la generación de video: {e}")
 
@@ -486,20 +511,12 @@ with tab_editor:
 
                 if auto_save_drive:
                     with st.spinner("Subiendo video ensamblado a Google Drive..."):
-                        service = init_drive()
-                        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                        res = upload_bytes(
-                            service=service,
-                            folder_id=st.secrets["GDRIVE_FOLDER_ID"],
-                            file_bytes=mp4_bytes,
-                            filename=f"ai_studio_ensamblado_{stamp}.mp4",
-                            mime_type="video/mp4",
+                        st.session_state.assembled_link = save_to_drive(
+                            mp4_bytes, "ai_studio_ensamblado", "mp4", "video/mp4"
                         )
-                        st.session_state.assembled_link = res.get("webViewLink", "")
-                        st.session_state.gallery_files = None
-                    st.success("¡Video ensamblado y guardado en tu Google Drive!")
-                else:
-                    st.success("¡Video ensamblado listo para descarga local! (No se subió a Google Drive).")
+
+                saved = " y guardado en tu Google Drive" if st.session_state.assembled_link else ""
+                st.success(f"¡Video ensamblado{saved}!")
             except Exception as e:
                 st.error(f"Error al ensamblar el video: {e}")
 
