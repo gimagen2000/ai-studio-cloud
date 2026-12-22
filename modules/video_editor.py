@@ -1,8 +1,10 @@
 import io
 import math
 import os
+import subprocess
 import tempfile
 import numpy as np
+from imageio_ffmpeg import get_ffmpeg_exe
 from PIL import Image, ImageOps
 
 # Evita AttributeError en moviepy==1.0.3 cuando Streamlit Cloud instala Pillow >= 10
@@ -88,6 +90,22 @@ def _fit_clip(clip, target_w: int, target_h: int):
     return resized.crop(x1=x1, y1=y1, x2=x1 + target_w, y2=y1 + target_h)
 
 
+def _normalize_video(src: str, dst: str) -> None:
+    """Aplica la rotación del celular y fuerza dimensiones pares antes de que moviepy lea el video."""
+    cmd = [
+        get_ffmpeg_exe(), "-y", "-i", src,
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        dst,
+    ]
+    result = subprocess.run(cmd, capture_output=True)
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace")[-500:]
+        raise ValueError(f"No se pudo procesar el video: {detail}")
+
+
 def extract_last_frame(video_bytes: bytes) -> bytes:
     """Extrae el último fotograma útil de un MP4 como JPEG bytes para encadenar escenas."""
     tmp_path = None
@@ -144,9 +162,15 @@ def assemble_media(
                     img_arr = np.asarray(_load_rgb_fitted(tmp_path, target_w, target_h), dtype=np.uint8)
                     clips.append(ImageClip(img_arr).set_duration(image_duration))
             elif ext in (".mp4", ".mov", ".webm", ".mkv"):
-                raw_clip = VideoFileClip(tmp_path)
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
+                    fixed_path = tmp.name
+                temp_paths.append(fixed_path)
+                _normalize_video(tmp_path, fixed_path)
+                raw_clip = VideoFileClip(fixed_path)
                 raw_clips.append(raw_clip)
                 clips.append(_fit_clip(raw_clip, target_w, target_h))
+            else:
+                raise ValueError(f"Formato no soportado: {uf.name}")
 
         if not clips:
             raise ValueError("No se encontraron archivos de imagen o video válidos.")
@@ -181,6 +205,7 @@ def assemble_media(
                 music_track = bg_audio.subclip(0, total_dur)
 
             music_track = music_track.volumex(music_volume).set_duration(total_dur)
+            music_track = music_track.fx(afx.audio_fadeout, min(2.0, total_dur))
             if final_video.audio is not None:
                 final_audio = CompositeAudioClip([final_video.audio, music_track]).set_duration(total_dur)
             else:
@@ -198,16 +223,16 @@ def assemble_media(
             "ffmpeg_params": ["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
             "logger": None,
         }
-        elif ext in (".mp4", ".mov", ".webm", ".mkv"):
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
-        fixed_path = tmp.name
-    temp_paths.append(fixed_path)
-    _normalize_video(tmp_path, fixed_path)
-    raw_clip = VideoFileClip(fixed_path)
-    raw_clips.append(raw_clip)
-    clips.append(_fit_clip(raw_clip, target_w, target_h))
-else:
-    raise ValueError(f"Formato no soportado: {uf.name}")
+        if final_video.audio is not None:
+            write_kwargs.update(
+                audio=True,
+                audio_codec="aac",
+                audio_fps=44100,
+                temp_audiofile=out_path + ".m4a",
+                remove_temp=True,
+            )
+        else:
+            write_kwargs["audio"] = False
 
         final_video.write_videofile(out_path, **write_kwargs)
 
