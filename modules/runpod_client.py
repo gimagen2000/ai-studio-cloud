@@ -13,7 +13,7 @@ def build_flux_workflow(
     height: int = 1024,
     seed: int = 42,
     steps: int = 20,
-    cfg: float = 3.5,
+    guidance: float = 3.5,
 ) -> dict:
     """Flujo base de ComfyUI para generación de imágenes (FLUX / Checkpoint estándar)."""
     return {
@@ -22,12 +22,13 @@ def build_flux_workflow(
             "inputs": {
                 "seed": seed,
                 "steps": steps,
-                "cfg": cfg,
+                # FLUX dev está destilado: CFG fijo en 1.0; la guía va en FluxGuidance
+                "cfg": 1.0,
                 "sampler_name": "euler",
                 "scheduler": "simple",
                 "denoise": 1,
                 "model": ["4", 0],
-                "positive": ["6", 0],
+                "positive": ["10", 0],
                 "negative": ["7", 0],
                 "latent_image": ["5", 0],
             },
@@ -55,6 +56,10 @@ def build_flux_workflow(
         "9": {
             "class_type": "SaveImage",
             "inputs": {"filename_prefix": "ai_studio", "images": ["8", 0]},
+        },
+        "10": {
+            "class_type": "FluxGuidance",
+            "inputs": {"conditioning": ["6", 0], "guidance": guidance},
         },
     }
 
