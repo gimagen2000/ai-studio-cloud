@@ -7,39 +7,37 @@ from PIL import Image, ImageOps
 RESAMPLE_LANCZOS = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
 
 
+def prepare_comfyui_image(
+    image_bytes: bytes,
+    width: int,
+    height: int,
+    filename: str,
+) -> dict:
+    """Ajusta una imagen al tamaño destino en PNG base64 para el payload 'images' de worker-comfyui."""
+    with Image.open(io.BytesIO(image_bytes)) as raw:
+        img = ImageOps.exif_transpose(raw).convert("RGB")
+        img = ImageOps.fit(img, (width, height), method=RESAMPLE_LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return {"name": filename, "image": b64}
+
+
 def build_flux_workflow(
     prompt: str,
     width: int = 1024,
     height: int = 1024,
     seed: int = 42,
     steps: int = 20,
-    guidance: float = 3.5,
+    cfg: float = 3.5,
+    input_image_name: str = None,
+    denoise: float = 1.0,
 ) -> dict:
-    """Flujo base de ComfyUI para generación de imágenes (FLUX / Checkpoint estándar)."""
-    return {
-        "3": {
-            "class_type": "KSampler",
-            "inputs": {
-                "seed": seed,
-                "steps": steps,
-                # FLUX dev está destilado: CFG fijo en 1.0; la guía va en FluxGuidance
-                "cfg": 1.0,
-                "sampler_name": "euler",
-                "scheduler": "simple",
-                "denoise": 1,
-                "model": ["4", 0],
-                "positive": ["10", 0],
-                "negative": ["7", 0],
-                "latent_image": ["5", 0],
-            },
-        },
+    """Flujo de ComfyUI para FLUX en modo Texto -> Imagen o Imagen -> Imagen (Img2Img)."""
+    workflow = {
         "4": {
             "class_type": "CheckpointLoaderSimple",
             "inputs": {"ckpt_name": "flux1-dev-fp8.safetensors"},
-        },
-        "5": {
-            "class_type": "EmptyLatentImage",
-            "inputs": {"width": width, "height": height, "batch_size": 1},
         },
         "6": {
             "class_type": "CLIPTextEncode",
@@ -57,11 +55,43 @@ def build_flux_workflow(
             "class_type": "SaveImage",
             "inputs": {"filename_prefix": "ai_studio", "images": ["8", 0]},
         },
-        "10": {
-            "class_type": "FluxGuidance",
-            "inputs": {"conditioning": ["6", 0], "guidance": guidance},
+    }
+
+    if input_image_name:
+        workflow["10"] = {
+            "class_type": "LoadImage",
+            "inputs": {"image": input_image_name},
+        }
+        workflow["11"] = {
+            "class_type": "VAEEncode",
+            "inputs": {"pixels": ["10", 0], "vae": ["4", 2]},
+        }
+        latent_ref = ["11", 0]
+        sampler_denoise = float(denoise)
+    else:
+        workflow["5"] = {
+            "class_type": "EmptyLatentImage",
+            "inputs": {"width": width, "height": height, "batch_size": 1},
+        }
+        latent_ref = ["5", 0]
+        sampler_denoise = 1.0
+
+    workflow["3"] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": seed,
+            "steps": steps,
+            "cfg": cfg,
+            "sampler_name": "euler",
+            "scheduler": "simple",
+            "denoise": sampler_denoise,
+            "model": ["4", 0],
+            "positive": ["6", 0],
+            "negative": ["7", 0],
+            "latent_image": latent_ref,
         },
     }
+    return workflow
 
 
 def _poll_job(base_url: str, job_id: str, headers: dict, timeout_sec: int, interval_sec: int) -> dict:
@@ -101,6 +131,7 @@ def run_comfyui_job(
     endpoint_id: str,
     workflow: dict,
     timeout_sec: int = 300,
+    input_images: list = None,
 ) -> bytes:
     """Envía un trabajo de imagen a RunPod Serverless y devuelve los bytes del PNG."""
     headers = {
@@ -109,10 +140,14 @@ def run_comfyui_job(
     }
     base_url = f"https://api.runpod.ai/v2/{endpoint_id}"
 
+    job_input = {"workflow": workflow}
+    if input_images:
+        job_input["images"] = input_images
+
     resp = requests.post(
         f"{base_url}/run",
         headers=headers,
-        json={"input": {"workflow": workflow}},
+        json={"input": job_input},
         timeout=30,
     )
     resp.raise_for_status()
