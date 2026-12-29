@@ -1,133 +1,275 @@
-import io
-import math
 import os
+import re
 import subprocess
 import tempfile
-import numpy as np
 from imageio_ffmpeg import get_ffmpeg_exe
 from PIL import Image, ImageOps
 
-# Evita AttributeError en moviepy==1.0.3 cuando Streamlit Cloud instala Pillow >= 10
-if not hasattr(Image, "ANTIALIAS"):
-    Image.ANTIALIAS = Image.Resampling.LANCZOS
-
 RESAMPLE_LANCZOS = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
-RESAMPLE_BICUBIC = Image.Resampling.BICUBIC if hasattr(Image, "Resampling") else Image.BICUBIC
-
-from moviepy.editor import (
-    AudioClip,
-    AudioFileClip,
-    CompositeAudioClip,
-    ImageClip,
-    VideoClip,
-    VideoFileClip,
-    afx,
-    concatenate_videoclips,
-)
 
 
-def _make_silent_audio(duration: float, fps: int = 44100) -> AudioClip:
-    """Crea una pista de silencio estéreo para evitar errores al mezclar fotos con clips con audio."""
-    def make_frame(t):
-        if np.ndim(t) == 0:
-            return np.zeros(2, dtype=np.float32)
-        return np.zeros((len(t), 2), dtype=np.float32)
-
-    return AudioClip(make_frame, duration=duration, fps=fps)
+def _run_ffmpeg(cmd: list, error_prefix: str = "Error de FFmpeg") -> None:
+    """Ejecuta un comando FFmpeg y devuelve el detalle del error si falla."""
+    result = subprocess.run(cmd, capture_output=True)
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace")[-600:]
+        raise ValueError(f"{error_prefix}: {detail}")
 
 
-def _load_rgb_fitted(image_path: str, target_w: int, target_h: int, scale_margin: float = 1.0) -> Image.Image:
-    """Abre una foto respetando rotación EXIF, convierte a RGB y recorta al tamaño exacto."""
-    with Image.open(image_path) as raw:
+def _probe_media(ffmpeg: str, path: str) -> tuple[bool, float]:
+    """Detecta si el archivo tiene pista de audio y su duración en segundos usando solo ffmpeg."""
+    result = subprocess.run(
+        [ffmpeg, "-hide_banner", "-i", path],
+        capture_output=True,
+    )
+    stderr = result.stderr.decode(errors="replace")
+    has_audio = bool(re.search(r"Stream\s+#\d+:\d+.*:\s*Audio:", stderr))
+
+    duration = 0.0
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+    if match:
+        hours, mins, secs = int(match.group(1)), int(match.group(2)), float(match.group(3))
+        duration = hours * 3600.0 + mins * 60.0 + secs
+
+    return has_audio, duration
+
+
+def _prepare_image(src_path: str, dst_path: str, target_w: int, target_h: int) -> None:
+    """Corrige rotación EXIF, recorta al aspecto exacto y guarda un JPEG limpio."""
+    with Image.open(src_path) as raw:
         img = ImageOps.exif_transpose(raw).convert("RGB")
-    fit_w = max(target_w, math.ceil(target_w * scale_margin))
-    fit_h = max(target_h, math.ceil(target_h * scale_margin))
-    return ImageOps.fit(img, (fit_w, fit_h), method=RESAMPLE_LANCZOS)
+        fitted = ImageOps.fit(img, (target_w, target_h), method=RESAMPLE_LANCZOS)
+        fitted.save(dst_path, format="JPEG", quality=92)
 
 
-def _make_ken_burns_clip(
-    image_path: str,
+def _safe_remove(path: str) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _image_to_segment(
+    ffmpeg: str,
+    src_path: str,
+    dst_path: str,
     target_w: int,
     target_h: int,
     duration: float,
-    zoom_amount: float = 0.08,
-) -> VideoClip:
-    """Genera un zoom suave (efecto Ken Burns) sobre una foto con costo $0 en GPU."""
-    base_img = _load_rgb_fitted(image_path, target_w, target_h, scale_margin=1.0 + zoom_amount + 0.02)
-    fit_w, fit_h = base_img.size
-    safe_duration = max(duration, 0.001)
+    fps: int,
+    ken_burns: bool,
+) -> None:
+    """Convierte una foto en un segmento MP4 estandarizado (con audio silencioso)."""
+    frames = max(1, int(round(duration * fps)))
+    exact_dur = frames / float(fps)
 
-    def make_frame(t: float):
-        progress = min(1.0, max(0.0, t / safe_duration))
-        zoom = 1.0 + zoom_amount * progress
-        crop_w = fit_w / zoom
-        crop_h = fit_h / zoom
-        left = max(0.0, (fit_w - crop_w) / 2.0)
-        top = max(0.0, (fit_h - crop_h) / 2.0)
-        right = min(float(fit_w), left + crop_w)
-        bottom = min(float(fit_h), top + crop_h)
-        frame = base_img.resize(
-            (target_w, target_h),
-            resample=RESAMPLE_BICUBIC,
-            box=(left, top, right, bottom),
+    prep_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
+            prep_path = tmp.name
+
+        if ken_burns:
+            # Imagen 2x para que el zoom en FFmpeg sea fluido sin saltos de píxel
+            _prepare_image(src_path, prep_path, target_w * 2, target_h * 2)
+            vf = (
+                f"zoompan=z='min(1.08,1+0.08*on/{frames})':"
+                f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={frames}:s={target_w}x{target_h}:fps={fps},"
+                "setsar=1,format=yuv420p"
+            )
+            cmd = [
+                ffmpeg, "-y",
+                "-i", prep_path,
+                "-f", "lavfi", "-t", f"{exact_dur:.3f}",
+                "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-vf", vf,
+                "-t", f"{exact_dur:.3f}",
+                "-r", str(fps),
+                "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
+                "-preset", "veryfast", "-crf", "23", "-threads", "2",
+                "-video_track_timescale", "90000",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+                dst_path,
+            ]
+        else:
+            _prepare_image(src_path, prep_path, target_w, target_h)
+            cmd = [
+                ffmpeg, "-y",
+                "-loop", "1", "-framerate", str(fps), "-t", f"{exact_dur:.3f}",
+                "-i", prep_path,
+                "-f", "lavfi", "-t", f"{exact_dur:.3f}",
+                "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-vf", "setsar=1,format=yuv420p",
+                "-t", f"{exact_dur:.3f}",
+                "-r", str(fps),
+                "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
+                "-preset", "veryfast", "-crf", "23", "-threads", "2",
+                "-video_track_timescale", "90000",
+                "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+                "-shortest",
+                dst_path,
+            ]
+
+        _run_ffmpeg(cmd, "No se pudo convertir la imagen a clip")
+    finally:
+        _safe_remove(prep_path)
+
+
+def _video_to_segment(
+    ffmpeg: str,
+    src_path: str,
+    dst_path: str,
+    target_w: int,
+    target_h: int,
+    fps: int,
+) -> bool:
+    """Estandariza un clip de video (rotación, recorte, fps y audio) y devuelve si traía audio."""
+    has_audio, _ = _probe_media(ffmpeg, src_path)
+    vf = (
+        f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
+        f"crop={target_w}:{target_h}:(iw-{target_w})/2:(ih-{target_h})/2,"
+        f"fps={fps},setsar=1,format=yuv420p"
+    )
+
+    if has_audio:
+        cmd = [
+            ffmpeg, "-y",
+            "-i", src_path,
+            "-map", "0:v:0", "-map", "0:a:0",
+            "-vf", vf,
+            "-r", str(fps),
+            "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
+            "-preset", "veryfast", "-crf", "23", "-threads", "2",
+            "-video_track_timescale", "90000",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+            dst_path,
+        ]
+    else:
+        cmd = [
+            ffmpeg, "-y",
+            "-i", src_path,
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-vf", vf,
+            "-r", str(fps),
+            "-c:v", "libx264", "-profile:v", "main", "-level", "4.0",
+            "-preset", "veryfast", "-crf", "23", "-threads", "2",
+            "-video_track_timescale", "90000",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+            "-shortest",
+            dst_path,
+        ]
+
+    _run_ffmpeg(cmd, "No se pudo normalizar el clip de video")
+    return has_audio
+
+
+def _concat_segments(ffmpeg: str, segment_paths: list, out_path: str) -> None:
+    """Une segmentos homogéneos sin recodificar (-c copy), usando mínima RAM."""
+    list_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".txt", encoding="utf-8") as f:
+            list_path = f.name
+            for p in segment_paths:
+                escaped = p.replace("\\", "/").replace("'", "'\\''")
+                f.write(f"file '{escaped}'\n")
+
+        cmd = [
+            ffmpeg, "-y",
+            "-f", "concat", "-safe", "0",
+            "-i", list_path,
+            "-c", "copy",
+            "-movflags", "+faststart",
+            out_path,
+        ]
+        _run_ffmpeg(cmd, "No se pudieron unir los clips")
+    finally:
+        _safe_remove(list_path)
+
+
+def _mix_background_music(
+    ffmpeg: str,
+    video_path: str,
+    music_path: str,
+    out_path: str,
+    music_volume: float,
+    keep_original_audio: bool,
+) -> None:
+    """Agrega música de fondo con bucle y fade-out copiando el video sin recodificar."""
+    _, total_dur = _probe_media(ffmpeg, video_path)
+    total_dur = max(0.5, total_dur)
+    fade_dur = min(2.0, total_dur)
+    fade_start = max(0.0, total_dur - fade_dur)
+
+    if keep_original_audio:
+        filter_complex = (
+            f"[1:a]volume={music_volume:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f}[bg];"
+            f"[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0,volume=1.8[aout]"
         )
-        return np.asarray(frame, dtype=np.uint8)
+    else:
+        filter_complex = (
+            f"[1:a]volume={music_volume:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f}[aout]"
+        )
 
-    return VideoClip(make_frame, duration=duration)
-
-
-def _fit_clip(clip, target_w: int, target_h: int):
-    """Ajusta un clip de video a la resolución destino manteniendo proporción exacta."""
-    if clip.w == target_w and clip.h == target_h:
-        return clip
-
-    scale = max(target_w / clip.w, target_h / clip.h)
-    new_w = max(target_w, math.ceil(clip.w * scale))
-    new_h = max(target_h, math.ceil(clip.h * scale))
-    resized = clip.resize(newsize=(new_w, new_h))
-    x1 = max(0, (resized.w - target_w) // 2)
-    y1 = max(0, (resized.h - target_h) // 2)
-    return resized.crop(x1=x1, y1=y1, x2=x1 + target_w, y2=y1 + target_h)
-
-
-def _normalize_video(src: str, dst: str) -> None:
-    """Aplica la rotación del celular y fuerza dimensiones pares antes de que moviepy lea el video."""
     cmd = [
-        get_ffmpeg_exe(), "-y", "-i", src,
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        dst,
+        ffmpeg, "-y",
+        "-i", video_path,
+        "-stream_loop", "-1", "-i", music_path,
+        "-filter_complex", filter_complex,
+        "-map", "0:v:0", "-map", "[aout]",
+        "-c:v", "copy",
+        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+        "-shortest",
+        "-movflags", "+faststart",
+        out_path,
     ]
-    result = subprocess.run(cmd, capture_output=True)
-    if result.returncode != 0:
-        detail = result.stderr.decode(errors="replace")[-500:]
-        raise ValueError(f"No se pudo procesar el video: {detail}")
+    _run_ffmpeg(cmd, "No se pudo mezclar la música de fondo")
 
 
 def extract_last_frame(video_bytes: bytes) -> bytes:
-    """Extrae el último fotograma útil de un MP4 como JPEG bytes para encadenar escenas."""
-    tmp_path = None
-    clip = None
+    """Extrae el último fotograma útil de un MP4 usando FFmpeg directo (baja RAM)."""
+    ffmpeg = get_ffmpeg_exe()
+    tmp_vid = None
+    tmp_jpg = None
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
-            tmp.write(video_bytes)
-            tmp_path = tmp.name
-        clip = VideoFileClip(tmp_path)
-        t = max(0.0, (clip.duration or 0.15) - 0.15)
-        frame = clip.get_frame(t)
-        buf = io.BytesIO()
-        Image.fromarray(frame).convert("RGB").save(buf, format="JPEG", quality=92)
-        return buf.getvalue()
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as f:
+            f.write(video_bytes)
+            tmp_vid = f.name
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as f:
+            tmp_jpg = f.name
+
+        # Salta directo cerca del final sin decodificar todo el video
+        cmd_tail = [
+            ffmpeg, "-y",
+            "-sseof", "-0.2",
+            "-i", tmp_vid,
+            "-frames:v", "1",
+            "-q:v", "2",
+            tmp_jpg,
+        ]
+        res = subprocess.run(cmd_tail, capture_output=True)
+
+        if res.returncode != 0 or not os.path.exists(tmp_jpg) or os.path.getsize(tmp_jpg) == 0:
+            # Respaldo para clips ultracortos (< 0.2 s)
+            cmd_fallback = [
+                ffmpeg, "-y",
+                "-i", tmp_vid,
+                "-frames:v", "1",
+                "-q:v", "2",
+                tmp_jpg,
+            ]
+            _run_ffmpeg(cmd_fallback, "No se pudo extraer el fotograma del video")
+
+        with open(tmp_jpg, "rb") as f:
+            return f.read()
     finally:
-        if clip is not None:
-            clip.close()
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+        _safe_remove(tmp_vid)
+        _safe_remove(tmp_jpg)
 
 
 def assemble_media(
@@ -140,54 +282,69 @@ def assemble_media(
     music_ext: str = ".mp3",
     music_volume: float = 0.25,
 ) -> bytes:
-    """Une fotos y videos en un único MP4 compatible con web/redes y devuelve sus bytes."""
+    """Une fotos y videos en un único MP4 compatible con web/redes usando FFmpeg puro."""
+    ffmpeg = get_ffmpeg_exe()
     target_w, target_h = resolution
-    raw_clips = []
-    clips = []
+    segment_paths = []
     temp_paths = []
-    final_video = None
+    any_clip_had_audio = False
 
     try:
         for uf in uploaded_files:
             ext = os.path.splitext(uf.name)[1].lower()
+            src_path = None
             with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
                 tmp.write(uf.getvalue())
-                tmp_path = tmp.name
-                temp_paths.append(tmp_path)
+                src_path = tmp.name
+                temp_paths.append(src_path)
+
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as seg_tmp:
+                seg_path = seg_tmp.name
+                temp_paths.append(seg_path)
 
             if ext in (".png", ".jpg", ".jpeg", ".webp"):
-                if ken_burns:
-                    clips.append(_make_ken_burns_clip(tmp_path, target_w, target_h, image_duration))
-                else:
-                    img_arr = np.asarray(_load_rgb_fitted(tmp_path, target_w, target_h), dtype=np.uint8)
-                    clips.append(ImageClip(img_arr).set_duration(image_duration))
+                _image_to_segment(
+                    ffmpeg=ffmpeg,
+                    src_path=src_path,
+                    dst_path=seg_path,
+                    target_w=target_w,
+                    target_h=target_h,
+                    duration=image_duration,
+                    fps=fps,
+                    ken_burns=ken_burns,
+                )
             elif ext in (".mp4", ".mov", ".webm", ".mkv"):
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
-                    fixed_path = tmp.name
-                temp_paths.append(fixed_path)
-                _normalize_video(tmp_path, fixed_path)
-                raw_clip = VideoFileClip(fixed_path)
-                raw_clips.append(raw_clip)
-                clips.append(_fit_clip(raw_clip, target_w, target_h))
+                had_audio = _video_to_segment(
+                    ffmpeg=ffmpeg,
+                    src_path=src_path,
+                    dst_path=seg_path,
+                    target_w=target_w,
+                    target_h=target_h,
+                    fps=fps,
+                )
+                if had_audio:
+                    any_clip_had_audio = True
             else:
                 raise ValueError(f"Formato no soportado: {uf.name}")
 
-        if not clips:
+            segment_paths.append(seg_path)
+            # Libera disco inmediatamente tras convertir cada entrada
+            _safe_remove(src_path)
+
+        if not segment_paths:
             raise ValueError("No se encontraron archivos de imagen o video válidos.")
 
-        if any(c.audio is not None for c in clips):
-            normalized = []
-            for c in clips:
-                if c.audio is None:
-                    silent = _make_silent_audio(c.duration)
-                    raw_clips.append(silent)
-                    normalized.append(c.set_audio(silent))
-                else:
-                    normalized.append(c)
-            clips = normalized
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as joined_tmp:
+            joined_path = joined_tmp.name
+            temp_paths.append(joined_path)
 
-        final_video = concatenate_videoclips(clips, method="compose")
+        _concat_segments(ffmpeg, segment_paths, joined_path)
 
+        # Libera los segmentos individuales antes de mezclar audio o leer el final
+        for p in segment_paths:
+            _safe_remove(p)
+
+        final_path = joined_path
         if music_bytes:
             safe_ext = music_ext if music_ext.startswith(".") else f".{music_ext}"
             with tempfile.NamedTemporaryFile(delete=False, suffix=safe_ext) as mtmp:
@@ -195,60 +352,23 @@ def assemble_media(
                 music_path = mtmp.name
                 temp_paths.append(music_path)
 
-            bg_audio = AudioFileClip(music_path)
-            raw_clips.append(bg_audio)
-            total_dur = final_video.duration
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as out_tmp:
+                final_path = out_tmp.name
+                temp_paths.append(final_path)
 
-            if bg_audio.duration < total_dur:
-                music_track = afx.audio_loop(bg_audio, duration=total_dur)
-            else:
-                music_track = bg_audio.subclip(0, total_dur)
-
-            music_track = music_track.volumex(music_volume).set_duration(total_dur)
-            music_track = music_track.fx(afx.audio_fadeout, min(2.0, total_dur))
-            if final_video.audio is not None:
-                final_audio = CompositeAudioClip([final_video.audio, music_track]).set_duration(total_dur)
-            else:
-                final_audio = music_track
-            final_video = final_video.set_audio(final_audio)
-
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as out_tmp:
-            out_path = out_tmp.name
-            temp_paths.append(out_path)
-        temp_paths.append(out_path + ".m4a")
-
-        write_kwargs = {
-            "fps": fps,
-            "codec": "libx264",
-            "ffmpeg_params": ["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
-            "logger": None,
-        }
-        if final_video.audio is not None:
-            write_kwargs.update(
-                audio=True,
-                audio_codec="aac",
-                audio_fps=44100,
-                temp_audiofile=out_path + ".m4a",
-                remove_temp=True,
+            _mix_background_music(
+                ffmpeg=ffmpeg,
+                video_path=joined_path,
+                music_path=music_path,
+                out_path=final_path,
+                music_volume=music_volume,
+                keep_original_audio=any_clip_had_audio,
             )
-        else:
-            write_kwargs["audio"] = False
+            _safe_remove(joined_path)
+            _safe_remove(music_path)
 
-        final_video.write_videofile(out_path, **write_kwargs)
-
-        with open(out_path, "rb") as f:
+        with open(final_path, "rb") as f:
             return f.read()
-
     finally:
-        if final_video is not None:
-            final_video.close()
-        for c in clips:
-            c.close()
-        for rc in raw_clips:
-            rc.close()
         for p in temp_paths:
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+            _safe_remove(p)
