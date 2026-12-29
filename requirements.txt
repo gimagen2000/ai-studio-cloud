@@ -1,7 +1,6 @@
 streamlit
 requests
 Pillow
-moviepy==1.0.3
+imageio-ffmpeg
 google-api-python-client
 google-auth
-google-auth-oauthlib
