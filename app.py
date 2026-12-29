@@ -1,6 +1,7 @@
 import os
 import random
 import re
+import time
 from datetime import datetime
 import streamlit as st
 from modules.prompt_expander import (
@@ -20,6 +21,7 @@ from modules.drive_manager import (
 )
 from modules.runpod_client import (
     build_flux_workflow,
+    prepare_comfyui_image,
     run_comfyui_job,
     run_video_job,
 )
@@ -35,6 +37,7 @@ for key, default in {
     "editable_prompt": "",
     "last_built_signature": None,
     "last_image": None,
+    "last_ref_image": None,
     "last_drive_link": "",
     "last_video": None,
     "last_video_link": "",
@@ -148,6 +151,8 @@ with st.sidebar:
     shot = st.selectbox("Plano / Encuadre", list(SHOT_MAP.keys()), disabled=not use_sidebar_styles)
     lens = st.selectbox("Lente / Cámara", list(LENS_MAP.keys()), disabled=not use_sidebar_styles)
 
+    img_steps = 20
+    img_cfg = 3.5
     camera_motion = NO_CAMERA_MOTION
     use_custom_vid_params = False
     vid_steps = vid_cfg = vid_length = vid_neg = None
@@ -155,7 +160,11 @@ with st.sidebar:
     lora_high = lora_low = ""
     lora_high_w = lora_low_w = 1.0
 
-    if media_type == "Video":
+    if media_type == "Imagen":
+        with st.expander("Ajustes avanzados de imagen (opcional)"):
+            img_steps = st.slider("Pasos FLUX (steps)", 10, 35, 20)
+            img_cfg = st.slider("CFG FLUX", 1.0, 7.0, 3.5, 0.5)
+    else:
         camera_motion = st.selectbox(
             "Movimiento de cámara",
             [
@@ -203,8 +212,8 @@ with st.sidebar:
     st.caption("Estado de módulos")
     st.success("Fase 1: Constructor local ($0)")
     st.success("Fase 2: Google Drive opcional")
-    st.success("Fase 3: GPU Imagen + Video")
-    st.success("Fase 4: Editor / Ensamblador ($0)")
+    st.success("Fase 3: GPU Imagen (T2I/I2I) + Video")
+    st.success("Fase 4: Editor FFmpeg ($0)")
 
 # --- ÁREA PRINCIPAL ---
 st.title("🎬 AI Studio Cloud")
@@ -221,13 +230,47 @@ with tab_gen:
     with col1:
         st.subheader("1. Tu escena base")
         raw_idea = st.text_area(
-            "Describe el sujeto y la acción (en inglés para mejores resultados en GPU):",
+            "Describe cómo quieres la imagen o acción final (en inglés para mejores resultados en GPU):",
             height=160,
-            placeholder="Ej: The parked sand-colored sedan turns on its bright headlights, white exhaust smoke puffs out...",
+            placeholder="Ej: Same scene but with dramatic warm sunset lighting, sharper metallic details...",
         )
 
         ref_image_bytes = None
-        if media_type == "Video":
+        img_denoise = 0.55
+
+        if media_type == "Imagen":
+            st.markdown("**Imagen base para modificar o mejorar (opcional / Imagen → Imagen):**")
+            uploaded_img_ref = st.file_uploader(
+                "Sube una foto para modificarla según tu prompt",
+                type=["png", "jpg", "jpeg", "webp"],
+                key="image_ref_upload",
+            )
+            if uploaded_img_ref is not None:
+                ref_image_bytes = uploaded_img_ref.getvalue()
+                st.image(ref_image_bytes, width=220, caption="Imagen base cargada")
+            elif st.session_state.last_image is not None and st.checkbox(
+                "Modificar o mejorar la última imagen generada con FLUX",
+                key="reuse_last_flux_for_img",
+            ):
+                ref_image_bytes = st.session_state.last_image
+                st.image(ref_image_bytes, width=220, caption="Última imagen FLUX (base)")
+
+            if ref_image_bytes is not None:
+                img_denoise = st.slider(
+                    "Fuerza de cambio (denoise)",
+                    min_value=0.20,
+                    max_value=0.95,
+                    value=0.55,
+                    step=0.05,
+                    help=(
+                        "0.25–0.45: mejora detalles/luz manteniendo casi igual el original. "
+                        "0.50–0.65: modifica elementos o estilo conservando la composición. "
+                        "0.70–0.90: cambios fuertes usando la foto solo como guía."
+                    ),
+                )
+                if use_sidebar_styles:
+                    st.caption("En Imagen → Imagen se conservan el encuadre, lente e iluminación base de la foto.")
+        else:
             st.markdown("**Imagen base para animar (opcional / Imagen → Video):**")
             uploaded_ref = st.file_uploader(
                 "Sube una foto para darle movimiento",
@@ -246,7 +289,8 @@ with tab_gen:
                 except Exception as e:
                     st.warning(f"No se pudo extraer el último fotograma: {e}")
             elif st.session_state.last_image is not None and st.checkbox(
-                "Usar la última imagen generada con FLUX como base"
+                "Usar la última imagen generada con FLUX como base",
+                key="reuse_last_flux_for_vid",
             ):
                 ref_image_bytes = st.session_state.last_image
                 st.image(ref_image_bytes, width=220, caption="Última imagen FLUX")
@@ -297,11 +341,13 @@ with tab_gen:
         if final_prompt and re.search(r"[áéíóúÁÉÍÓÚñÑ¿¡]", final_prompt):
             st.warning("El prompt contiene caracteres en español. Tradúcelo a inglés antes de gastar GPU.")
 
-        if st.button(
-            f"🚀 Generar {media_type} en GPU",
-            type="primary",
-            use_container_width=True,
-        ):
+        btn_label = (
+            "🚀 Modificar Imagen en GPU (Img2Img)"
+            if (media_type == "Imagen" and ref_image_bytes is not None)
+            else f"🚀 Generar {media_type} en GPU"
+        )
+
+        if st.button(btn_label, type="primary", use_container_width=True):
             if not final_prompt.strip():
                 st.warning("Primero arma o escribe un prompt en el cuadro de arriba.")
             elif media_type == "Video" and use_lora and (not lora_high.strip() or not lora_low.strip()):
@@ -317,23 +363,45 @@ with tab_gen:
                     width, height = ASPECT_DIMENSIONS[aspect_ratio]
                     seed = random.randint(1, 999_999_999) if seed_input == 0 else int(seed_input)
                     st.session_state.last_seed = seed
+
+                    input_images = None
+                    ref_name = None
+                    if ref_image_bytes is not None:
+                        ref_name = f"ref_{seed}_{int(time.time())}.png"
+                        input_images = [
+                            prepare_comfyui_image(ref_image_bytes, width=width, height=height, filename=ref_name)
+                        ]
+
                     workflow = build_flux_workflow(
                         prompt=final_prompt,
                         width=width,
                         height=height,
                         seed=seed,
+                        steps=img_steps,
+                        cfg=img_cfg,
+                        input_image_name=ref_name,
+                        denoise=img_denoise if ref_name else 1.0,
                     )
 
-                    with st.spinner("Encendiendo GPU en RunPod y generando imagen..."):
+                    spinner_msg = (
+                        f"Modificando imagen en RunPod (denoise={img_denoise})..."
+                        if ref_name
+                        else "Encendiendo GPU en RunPod y generando imagen..."
+                    )
+                    with st.spinner(spinner_msg):
                         img_bytes = run_comfyui_job(
                             api_key=st.secrets["RUNPOD_API_KEY"],
                             endpoint_id=st.secrets["RUNPOD_ENDPOINT_ID"],
                             workflow=workflow,
+                            input_images=input_images,
                         )
 
+                    st.session_state.last_ref_image = ref_image_bytes
                     st.session_state.last_image = img_bytes
+                    mode_tag = f"I2I (denoise={img_denoise})" if ref_name else "T2I"
                     st.session_state.last_run_info = (
-                        f"Imagen | Perfil: {profile} | {width}x{height} | Semilla: {seed}"
+                        f"Imagen {mode_tag} | Perfil: {profile} | {width}x{height} | "
+                        f"steps={img_steps}, cfg={img_cfg} | Semilla: {seed}"
                     )
 
                     if auto_save_drive:
@@ -343,7 +411,7 @@ with tab_gen:
                             )
 
                     saved = " y guardada en tu Google Drive" if st.session_state.last_drive_link else ""
-                    st.success(f"¡Imagen generada{saved}! (Semilla: {seed})")
+                    st.success(f"¡Imagen lista{saved}! (Semilla: {seed})")
                 except Exception as e:
                     st.error(f"Error durante la generación de imagen: {e}")
             else:
@@ -410,8 +478,17 @@ with tab_gen:
 
     if st.session_state.last_image:
         st.divider()
-        st.subheader("🖼️ Última imagen generada")
-        st.image(st.session_state.last_image, use_container_width=True)
+        if st.session_state.last_ref_image is not None:
+            st.subheader("🖼️ Comparación: Antes vs. Después")
+            c_before, c_after = st.columns(2)
+            with c_before:
+                st.image(st.session_state.last_ref_image, caption="Imagen base (antes)", use_container_width=True)
+            with c_after:
+                st.image(st.session_state.last_image, caption="Resultado modificado (después)", use_container_width=True)
+        else:
+            st.subheader("🖼️ Última imagen generada")
+            st.image(st.session_state.last_image, use_container_width=True)
+
         c_dl, c_link = st.columns(2)
         with c_dl:
             st.download_button(
@@ -496,6 +573,7 @@ with tab_editor:
 
         if st.button("🎬 Ensamblar video final ($0)", type="primary", use_container_width=True):
             try:
+                st.session_state.assembled_video = None
                 st.session_state.assembled_link = ""
                 with st.spinner("Ensamblando fotos y clips en un nuevo MP4..."):
                     mp4_bytes = assemble_media(
