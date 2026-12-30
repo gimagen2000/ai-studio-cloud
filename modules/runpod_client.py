@@ -7,6 +7,39 @@ from PIL import Image, ImageOps
 RESAMPLE_LANCZOS = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
 
 
+def _sanitize_for_debug(obj, parent_key: str = ""):
+    """Resume cadenas base64 largas para mostrar el payload real en el panel de diagnóstico."""
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_debug(v, parent_key=k) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_for_debug(v, parent_key=parent_key) for v in obj]
+    if isinstance(obj, str):
+        if parent_key in ("prompt", "negative_prompt", "text"):
+            return obj
+        if len(obj) > 250:
+            approx_kb = round(len(obj) * 0.75 / 1024, 1)
+            return f"<base64 ~{approx_kb} KB>"
+    return obj
+
+
+def _extract_meta(job_id: str, data: dict, payload_sent: dict) -> dict:
+    """Extrae tiempos reales de RunPod y resumen del JSON enviado."""
+    output = data.get("output")
+    if isinstance(output, dict):
+        output_summary = list(output.keys())
+    else:
+        output_summary = type(output).__name__
+
+    return {
+        "job_id": job_id,
+        "status": data.get("status"),
+        "delay_sec": round((data.get("delayTime") or 0) / 1000.0, 2),
+        "exec_sec": round((data.get("executionTime") or 0) / 1000.0, 2),
+        "output_keys": output_summary,
+        "payload_sent": _sanitize_for_debug(payload_sent),
+    }
+
+
 def prepare_comfyui_image(
     image_bytes: bytes,
     width: int,
@@ -126,14 +159,35 @@ def _poll_job(base_url: str, job_id: str, headers: dict, timeout_sec: int, inter
     raise TimeoutError(f"RunPod tardó demasiado (timeout alcanzado, job={job_id}).")
 
 
+def _decode_image_output(output) -> bytes:
+    """Extrae los bytes del PNG desde la respuesta de worker-comfyui."""
+    if isinstance(output, dict):
+        images = output.get("images") or output.get("message")
+        if isinstance(images, list) and images:
+            first = images[0]
+            if isinstance(first, dict) and "data" in first:
+                return base64.b64decode(first["data"].split(",")[-1])
+            if isinstance(first, str):
+                if first.startswith("http"):
+                    return requests.get(first, timeout=60).content
+                return base64.b64decode(first.split(",")[-1])
+        if isinstance(output.get("message"), str):
+            msg = output["message"]
+            if msg.startswith("http"):
+                return requests.get(msg, timeout=60).content
+            return base64.b64decode(msg.split(",")[-1])
+    raise ValueError(f"Formato de salida inesperado de RunPod: {str(output)[:300]}")
+
+
 def run_comfyui_job(
     api_key: str,
     endpoint_id: str,
     workflow: dict,
     timeout_sec: int = 300,
     input_images: list = None,
-) -> bytes:
-    """Envía un trabajo de imagen a RunPod Serverless y devuelve los bytes del PNG."""
+    return_meta: bool = False,
+):
+    """Envía un trabajo de imagen a RunPod Serverless y devuelve los bytes del PNG (y metadatos si se piden)."""
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -154,17 +208,18 @@ def run_comfyui_job(
     job_id = resp.json()["id"]
 
     data = _poll_job(base_url, job_id, headers, timeout_sec=timeout_sec, interval_sec=3)
-    output = data.get("output", {})
-    images = output.get("images") or output.get("message")
-    if isinstance(images, list) and images:
-        first = images[0]
-        if isinstance(first, dict) and "data" in first:
-            return base64.b64decode(first["data"])
-        if isinstance(first, str) and first.startswith("http"):
-            return requests.get(first, timeout=60).content
-    if isinstance(output.get("message"), str):
-        return base64.b64decode(output["message"])
-    raise ValueError(f"Formato de salida inesperado de RunPod: {str(output)[:300]}")
+    img_bytes = _decode_image_output(data.get("output", {}))
+
+    if return_meta:
+        debug_summary = {
+            "endpoint_id": endpoint_id,
+            "mode": "Img2Img" if input_images else "Text2Img",
+            "sampler": workflow.get("3", {}).get("inputs", {}),
+            "prompt": workflow.get("6", {}).get("inputs", {}).get("text", ""),
+            "images": input_images or [],
+        }
+        return img_bytes, _extract_meta(job_id, data, debug_summary)
+    return img_bytes
 
 
 def _decode_video_output(output) -> bytes:
@@ -240,8 +295,9 @@ def run_video_job(
     steps: int = None,
     cfg: float = None,
     lora_pairs: list = None,
-) -> bytes:
-    """Envía un trabajo de video al endpoint LTX/Wan2.2 con base64 puro, LoRA y parámetros opcionales."""
+    return_meta: bool = False,
+):
+    """Envía un trabajo de video al endpoint LTX/Wan2.2 y devuelve los bytes del MP4 (y metadatos si se piden)."""
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -277,4 +333,9 @@ def run_video_job(
     job_id = resp.json()["id"]
 
     data = _poll_job(base_url, job_id, headers, timeout_sec=timeout_sec, interval_sec=5)
-    return _decode_video_output(data.get("output"))
+    vid_bytes = _decode_video_output(data.get("output"))
+
+    if return_meta:
+        debug_payload = {"endpoint_id": endpoint_id, **payload}
+        return vid_bytes, _extract_meta(job_id, data, debug_payload)
+    return vid_bytes
