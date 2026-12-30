@@ -40,9 +40,12 @@ for key, default in {
     "last_ref_image": None,
     "last_drive_link": "",
     "last_video": None,
+    "last_video_sig": None,
+    "last_video_frame": None,
     "last_video_link": "",
     "last_seed": None,
     "last_run_info": "",
+    "last_debug_meta": None,
     "assembled_video": None,
     "assembled_link": "",
     "gallery_files": None,
@@ -106,6 +109,22 @@ def _on_profile_change():
     """Sincroniza el guardado automático en Drive al cambiar el perfil."""
     selected = st.session_state.profile_select
     st.session_state.auto_save_drive = PROFILE_PRESETS[selected]["auto_save_drive"]
+
+
+def _clear_media_ram():
+    """Libera imágenes y videos guardados en memoria de sesión para evitar OOM en Streamlit Cloud."""
+    for k in (
+        "last_image",
+        "last_ref_image",
+        "last_drive_link",
+        "last_video",
+        "last_video_sig",
+        "last_video_frame",
+        "last_video_link",
+        "assembled_video",
+        "assembled_link",
+    ):
+        st.session_state[k] = "" if k.endswith("_link") else None
 
 
 # --- ACCESO (se activa solo si defines APP_PASSWORD en Secrets) ---
@@ -209,11 +228,15 @@ with st.sidebar:
     )
 
     st.divider()
+    if st.button("🧹 Liberar RAM de sesión", use_container_width=True):
+        _clear_media_ram()
+        st.rerun()
+
     st.caption("Estado de módulos")
-    st.success("Fase 1: Constructor local ($0)")
-    st.success("Fase 2: Google Drive opcional")
-    st.success("Fase 3: GPU Imagen (T2I/I2I) + Video")
-    st.success("Fase 4: Editor FFmpeg ($0)")
+    st.success("Constructor local ($0)")
+    st.success("Google Drive opcional")
+    st.success("Imagen (T2I / Img2Img) + Video")
+    st.success("Editor FFmpeg puro ($0)")
 
 # --- ÁREA PRINCIPAL ---
 st.title("🎬 AI Studio Cloud")
@@ -230,9 +253,9 @@ with tab_gen:
     with col1:
         st.subheader("1. Tu escena base")
         raw_idea = st.text_area(
-            "Describe cómo quieres la imagen o acción final (en inglés para mejores resultados en GPU):",
+            "Describe el resultado o la acción física (en inglés para mejores resultados en GPU):",
             height=160,
-            placeholder="Ej: Same scene but with dramatic warm sunset lighting, sharper metallic details...",
+            placeholder="Ej: A steady shot of the parked sand-colored sedan. The headlights switch on brightly...",
         )
 
         ref_image_bytes = None
@@ -263,13 +286,11 @@ with tab_gen:
                     value=0.55,
                     step=0.05,
                     help=(
-                        "0.25–0.45: mejora detalles/luz manteniendo casi igual el original. "
-                        "0.50–0.65: modifica elementos o estilo conservando la composición. "
+                        "0.25–0.45: pule detalles y luz conservando casi intacto el original. "
+                        "0.50–0.65: modifica elementos o ambiente manteniendo la composición. "
                         "0.70–0.90: cambios fuertes usando la foto solo como guía."
                     ),
                 )
-                if use_sidebar_styles:
-                    st.caption("En Imagen → Imagen se conservan el encuadre, lente e iluminación base de la foto.")
         else:
             st.markdown("**Imagen base para animar (opcional / Imagen → Video):**")
             uploaded_ref = st.file_uploader(
@@ -281,10 +302,18 @@ with tab_gen:
                 ref_image_bytes = uploaded_ref.getvalue()
                 st.image(ref_image_bytes, width=220, caption="Imagen base cargada")
             elif st.session_state.last_video is not None and st.checkbox(
-                "Continuar desde el último fotograma del último video (encadenar escena)"
+                "Continuar desde el último fotograma del último video (encadenar escena)",
+                key="chain_last_video_frame",
             ):
                 try:
-                    ref_image_bytes = extract_last_frame(st.session_state.last_video)
+                    vid_sig = (st.session_state.last_seed, len(st.session_state.last_video))
+                    if (
+                        st.session_state.last_video_sig != vid_sig
+                        or st.session_state.last_video_frame is None
+                    ):
+                        st.session_state.last_video_frame = extract_last_frame(st.session_state.last_video)
+                        st.session_state.last_video_sig = vid_sig
+                    ref_image_bytes = st.session_state.last_video_frame
                     st.image(ref_image_bytes, width=220, caption="Último fotograma del video anterior")
                 except Exception as e:
                     st.warning(f"No se pudo extraer el último fotograma: {e}")
@@ -294,9 +323,6 @@ with tab_gen:
             ):
                 ref_image_bytes = st.session_state.last_image
                 st.image(ref_image_bytes, width=220, caption="Última imagen FLUX")
-
-            if ref_image_bytes is not None and use_sidebar_styles:
-                st.caption("En Imagen → Video se conservan el encuadre, lente e iluminación de tu foto original.")
 
         prompt_signature = (
             raw_idea.strip(), media_type, style, lighting, shot, lens,
@@ -323,7 +349,7 @@ with tab_gen:
     with col2:
         st.subheader("2. Prompt maestro (editable)")
         final_prompt = st.text_area(
-            "Este es el prompt final que recibirá la GPU:",
+            "Este es el prompt final exacto que recibirá la GPU:",
             height=180,
             key="editable_prompt",
         )
@@ -348,8 +374,22 @@ with tab_gen:
         )
 
         if st.button(btn_label, type="primary", use_container_width=True):
-            if not final_prompt.strip():
-                st.warning("Primero arma o escribe un prompt en el cuadro de arriba.")
+            prompt_to_send = final_prompt.strip()
+            if not prompt_to_send and raw_idea.strip():
+                prompt_to_send = build_local_prompt(
+                    idea=raw_idea,
+                    media_type=media_type,
+                    style=style,
+                    lighting=lighting,
+                    shot=shot,
+                    lens=lens,
+                    camera_motion=camera_motion,
+                    is_i2v=(ref_image_bytes is not None),
+                    profile=profile,
+                )
+
+            if not prompt_to_send:
+                st.warning("Escribe una escena base o un prompt maestro antes de generar.")
             elif media_type == "Video" and use_lora and (not lora_high.strip() or not lora_low.strip()):
                 st.warning("Completa ambos archivos LoRA ('high' y 'low') o desactiva la casilla.")
             elif missing := missing_secrets(
@@ -373,7 +413,7 @@ with tab_gen:
                         ]
 
                     workflow = build_flux_workflow(
-                        prompt=final_prompt,
+                        prompt=prompt_to_send,
                         width=width,
                         height=height,
                         seed=seed,
@@ -389,19 +429,21 @@ with tab_gen:
                         else "Encendiendo GPU en RunPod y generando imagen..."
                     )
                     with st.spinner(spinner_msg):
-                        img_bytes = run_comfyui_job(
+                        img_bytes, meta = run_comfyui_job(
                             api_key=st.secrets["RUNPOD_API_KEY"],
                             endpoint_id=st.secrets["RUNPOD_ENDPOINT_ID"],
                             workflow=workflow,
                             input_images=input_images,
+                            return_meta=True,
                         )
 
                     st.session_state.last_ref_image = ref_image_bytes
                     st.session_state.last_image = img_bytes
+                    st.session_state.last_debug_meta = meta
                     mode_tag = f"I2I (denoise={img_denoise})" if ref_name else "T2I"
                     st.session_state.last_run_info = (
-                        f"Imagen {mode_tag} | Perfil: {profile} | {width}x{height} | "
-                        f"steps={img_steps}, cfg={img_cfg} | Semilla: {seed}"
+                        f"Imagen {mode_tag} | {width}x{height} | steps={img_steps}, cfg={img_cfg} | "
+                        f"GPU: {meta['exec_sec']}s (cola: {meta['delay_sec']}s) | Semilla: {seed}"
                     )
 
                     if auto_save_drive:
@@ -435,10 +477,10 @@ with tab_gen:
                         "Encendiendo GPU de video en RunPod (LTX / Wan2.2)... "
                         "Esto puede tardar entre 1 y 3 minutos."
                     ):
-                        vid_bytes = run_video_job(
+                        vid_bytes, meta = run_video_job(
                             api_key=st.secrets["RUNPOD_API_KEY"],
                             endpoint_id=st.secrets["RUNPOD_VIDEO_ENDPOINT_ID"],
-                            prompt=final_prompt,
+                            prompt=prompt_to_send,
                             image_bytes=ref_image_bytes,
                             width=width,
                             height=height,
@@ -448,18 +490,22 @@ with tab_gen:
                             steps=vid_steps if use_custom_vid_params else None,
                             cfg=vid_cfg if use_custom_vid_params else None,
                             lora_pairs=lora_pairs,
+                            return_meta=True,
                         )
 
                     st.session_state.last_video = vid_bytes
-                    mode_label = "I2V (con imagen base)" if ref_image_bytes else "T2V (solo texto)"
+                    st.session_state.last_video_sig = None
+                    st.session_state.last_video_frame = None
+                    st.session_state.last_debug_meta = meta
+                    mode_label = "I2V" if ref_image_bytes else "T2V"
                     params_label = (
                         f"Manual (steps={vid_steps}, cfg={vid_cfg}, length={vid_length})"
                         if use_custom_vid_params
-                        else "Defaults del worker"
+                        else "Defaults worker"
                     )
                     st.session_state.last_run_info = (
-                        f"Video {mode_label} | Perfil: {profile} | {width}x{height} | "
-                        f"Cámara: {camera_motion} | {params_label} | Semilla: {seed}"
+                        f"Video {mode_label} | {width}x{height} | {params_label} | "
+                        f"GPU: {meta['exec_sec']}s (cola: {meta['delay_sec']}s) | Semilla: {seed}"
                     )
 
                     if auto_save_drive:
@@ -475,6 +521,10 @@ with tab_gen:
 
         if st.session_state.last_run_info:
             st.caption(f"Última ejecución: {st.session_state.last_run_info}")
+
+        if st.session_state.last_debug_meta:
+            with st.expander("🔍 Diagnóstico técnico (Rayos X de RunPod)"):
+                st.json(st.session_state.last_debug_meta)
 
     if st.session_state.last_image:
         st.divider()
@@ -532,7 +582,7 @@ with tab_editor:
     st.subheader("🎞️ Armar contenido nuevo desde tus fotos y videos ($0 en GPU)")
     st.caption(
         "Sube varias imágenes y/o clips de video en el orden que prefieras. "
-        "El sistema los ajustará al mismo formato y los unirá en un solo MP4."
+        "Si acabas de generar varios videos en esta sesión, pulsa 'Liberar RAM de sesión' en la barra lateral antes de ensamblar."
     )
 
     uploaded_media = st.file_uploader(
@@ -575,7 +625,7 @@ with tab_editor:
             try:
                 st.session_state.assembled_video = None
                 st.session_state.assembled_link = ""
-                with st.spinner("Ensamblando fotos y clips en un nuevo MP4..."):
+                with st.spinner("Ensamblando fotos y clips con FFmpeg..."):
                     mp4_bytes = assemble_media(
                         uploaded_files=uploaded_media,
                         image_duration=img_secs,
